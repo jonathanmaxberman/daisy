@@ -438,8 +438,10 @@ static sig *native_sig(Class cls, SEL sel, id self) {
 }
 
 /* ---------------------------------------------------------------- variable argument lists */
-typedef struct { ffi_type *t[64]; void *v[64]; uint64_t store[64]; int n; } vargs;
-static void va_add(vargs *x, ffi_type *t, uint64_t bits) { if (x->n >= 64) return; x->store[x->n] = bits; x->t[x->n] = t; x->v[x->n] = &x->store[x->n]; x->n++; }
+/* room for long lists: Scrivener's page layout defaults are one dictionaryWithObjectsAndKeys: of 60 objects and keys */
+#define VA_MAX 512
+typedef struct { ffi_type *t[VA_MAX]; void *v[VA_MAX]; uint64_t store[VA_MAX]; int n; } vargs;
+static void va_add(vargs *x, ffi_type *t, uint64_t bits) { if (x->n >= VA_MAX) return; x->store[x->n] = bits; x->t[x->n] = t; x->v[x->n] = &x->store[x->n]; x->n++; }
 /* printf/NSString-format arguments from the 32-bit stack, each widened the way the 64-bit callee reads it */
 static void va_format(vargs *x, const char *f, const uint32_t *va) {
     int k = 0;
@@ -472,12 +474,13 @@ static void va_format(vargs *x, const char *f, const uint32_t *va) {
 }
 uint32_t m32_fmt_string(uint32_t fmt, const uint32_t *va) {
     NSString *f = O(fmt); if (!f) return 0;
-    vargs x = {0};
+    vargs *x = calloc(1, sizeof *x);            /* on the heap: this may run on the program's stack */
     id cls = [NSString class]; SEL s = @selector(stringWithFormat:);
-    va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)cls); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)s); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)f);
-    va_format(&x, f.UTF8String, va);
+    va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)cls); va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)s); va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)f);
+    va_format(x, f.UTF8String, va);
     ffi_cif cif; id r = nil;
-    if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, 3, x.n, &ffi_type_pointer, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(objc_msgSend), &r, x.v);
+    if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, 3, x->n, &ffi_type_pointer, x->t) == FFI_OK) ffi_call(&cif, FFI_FN(objc_msgSend), &r, x->v);
+    free(x);
     return H(r);
 }
 
@@ -775,9 +778,12 @@ static void native_call(void *p) {
             vargs x = {0};
             for (int i = 0; i < c->last; i++) va_add(&x, g->a[i]->ft, 0), memcpy(&x.store[i], c->av[i], 8);
             if (g->var_kind == 1 && c->last > 2) { id f; memcpy(&f, c->av[c->last - 1], 8); if (f) va_format(&x, [f UTF8String], c->w); }
-            else if (g->var_kind == 2) { for (int k = 0; k < 60; k++) { id o = O(c->w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; } }
+            else if (g->var_kind == 2) {      /* objects until nil; the native list always ends with one */
+                for (int k = 0; c->w[k] && x.n < VA_MAX - 1; k++) va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)O(c->w[k]));
+                va_add(&x, &ffi_type_pointer, 0);
+            }
             else if (g->var_kind == 3) {        /* after the first color: a location (a CGFloat, promoted to double) and a color, until nil */
-                for (int k = 0; k < 90; ) {
+                for (int k = 0; x.n < VA_MAX - 3; ) {
                     uint64_t d; memcpy(&d, &c->w[k], 8); va_add(&x, &ffi_type_double, d); k += 2;
                     id o = O(c->w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; k++;
                 }
