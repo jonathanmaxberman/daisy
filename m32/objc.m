@@ -609,6 +609,50 @@ static pmeth *make_method(Class cls, uint32_t name32, uint32_t types32, uint32_t
    float is a CGFloat) and calls the program's invoke. The wrapper is never freed (it lives as long as any native
    holder may call it). */
 enum { BLK_NEEDS_FREE = 1 << 24, BLK_HAS_COPY_DISPOSE = 1 << 25, BLK_IS_GLOBAL = 1 << 28, BLK_HAS_SIGNATURE = 1 << 30 };
+/* The program's blocks and __block variables, moved off its stack as the blocks runtime does, in low memory.
+   A block (32-bit): {isa, flags, reserved, invoke, descriptor}, descriptor {reserved, size, [copy, dispose], ...}.
+   A __block variable: {isa, forwarding, flags, size, [keep, destroy], ...}. Flags keep a reference count (bits 1-15). */
+static uint32_t blk_copy32(uint32_t b32) {
+    if (!b32) return 0;
+    uint32_t *bl = P(b32), fl = bl[1];
+    if (fl & BLK_IS_GLOBAL) return b32;
+    if (fl & BLK_NEEDS_FREE) { if ((fl & 0xfffe) != 0xfffe) bl[1] = fl + 2; return b32; }
+    const uint32_t *d = P(bl[4]);
+    uint32_t size = d[1] < 20 ? 20 : d[1];
+    uint32_t *c = lo_alloc(size, 0); memcpy(c, bl, size);
+    c[1] = (fl & ~0xfffe) | BLK_NEEDS_FREE | 2;                  /* reference count 1 */
+    if (fl & BLK_HAS_COPY_DISPOSE) { uint32_t w2[2] = {A32(c), b32}; m32_call(d[2], w2, 2); }
+    return A32(c);
+}
+static void blk_release32(uint32_t b32) {
+    if (!b32) return;
+    uint32_t *bl = P(b32), fl = bl[1];
+    if (!(fl & BLK_NEEDS_FREE) || (fl & 0xfffe) == 0xfffe) return;
+    bl[1] = fl - 2;
+    if (((fl - 2) & 0xfffe) == 0) {
+        if (fl & BLK_HAS_COPY_DISPOSE) { const uint32_t *d = P(bl[4]); uint32_t w1[1] = {b32}; m32_call(d[3], w1, 1); }
+        lo_free(bl);
+    }
+}
+static uint32_t byref_copy32(uint32_t v32) {
+    uint32_t *v = P(v32), *f = P(v[1]);                          /* where the variable is now */
+    if (f[2] & BLK_NEEDS_FREE) { if ((f[2] & 0xfffe) != 0xfffe) f[2] += 2; return v[1]; }
+    uint32_t size = v[3] < 16 ? 16 : v[3];
+    uint32_t *c = lo_alloc(size, 0); memcpy(c, v, size);
+    c[1] = A32(c); c[2] = (v[2] & ~0xfffe) | BLK_NEEDS_FREE | 4; /* one for the stack, one for the block, as the runtime */
+    v[1] = A32(c);                                               /* the stack's copy forwards to it from now on */
+    if (v[2] & BLK_HAS_COPY_DISPOSE) { uint32_t w2[2] = {A32(c), v32}; m32_call(v[4], w2, 2); }
+    return A32(c);
+}
+static void byref_release32(uint32_t v32) {
+    uint32_t *v = P(((uint32_t *)P(v32))[1]), fl = v[2];
+    if (!(fl & BLK_NEEDS_FREE) || (fl & 0xfffe) == 0xfffe) return;
+    v[2] = fl - 2;
+    if (((fl - 2) & 0xfffe) == 0) {
+        if (fl & BLK_HAS_COPY_DISPOSE) { uint32_t w1[1] = {A32(v)}; m32_call(v[5], w1, 1); }
+        lo_free(v);
+    }
+}
 typedef struct { unsigned long reserved, size; } nblk_desc;
 typedef struct { void *isa; int32_t flags, reserved; void *invoke; nblk_desc *desc; uint32_t b32; sig *g; ffi_closure *cl; } nblk;
 static nblk_desc g_nblk_desc = {0, sizeof(nblk)};
@@ -656,14 +700,7 @@ static id block_in(uint32_t b32) {
     char e32n[512]; size_t k = 0; for (const char *p = e32; *p && k + 1 < sizeof e32n; p++) if (!(*p >= '0' && *p <= '9')) e32n[k++] = *p; e32n[k] = 0;
     sig *g = sig_parse(e64, 64, "", e32n);
     if (!g || !g->n || (g->ret->k == K_ST && g->ret->s32 > 8)) { fprintf(stderr, "m32 objc: cannot take the block signature %s\n", e32); return nil; }
-    uint32_t keep = b32;
-    if (!(fl & BLK_IS_GLOBAL)) {          /* off the program's stack: its own copy helper retains what it captured */
-        uint32_t size = d[1] < 20 ? 20 : d[1];
-        uint32_t *c = lo_alloc(size, 0); memcpy(c, bl, size);
-        c[1] = (fl & ~0xfffe) | BLK_NEEDS_FREE | 2;                  /* reference count 1, as _Block_copy leaves it */
-        if (fl & BLK_HAS_COPY_DISPOSE) { uint32_t w2[2] = {A32(c), b32}; m32_call(d[2], w2, 2); }
-        keep = A32(c);
-    }
+    uint32_t keep = blk_copy32(b32);      /* off the program's stack: its own copy helper retains what it captured */
     nblk *b = calloc(1, sizeof *b);
     b->isa = _NSConcreteGlobalBlock; b->flags = BLK_IS_GLOBAL; b->desc = &g_nblk_desc; b->b32 = keep; b->g = g;
     b->cl = ffi_closure_alloc(sizeof(ffi_closure), &b->invoke);
@@ -1304,18 +1341,27 @@ MAC(objc_copyStruct)          { memmove(P(a[0]), P(a[1]), a[2]); return 0; }    
 MAC(objc_assign_global)       { *(uint32_t *)P(a[1]) = a[0]; return a[0]; }       /* garbage-collection write barriers: plain stores */
 MAC(objc_assign_ivar)         { *(uint32_t *)((uint8_t *)P(a[1]) + (int32_t)a[2]) = a[0]; return a[0]; }
 MAC(objc_enumerationMutation) { m32_fatal("a collection was changed while the program enumerated it (%s)", object_getClassName(O(a[0]))); }
-/* The program's own blocks: helpers the compiler emits to copy and dispose of a captured variable. An object is
-   retained and released; another block or a __block variable is shared, not copied (blocks of the program are not
-   moved to the heap here). */
+/* The program's own blocks: helpers the compiler emits to copy and dispose of a captured variable, when a block
+   is copied. An object is retained and released; another block, or a __block variable, is moved off the stack too
+   (a completion handler that captured a block outlived the stack it was on: Scrivener jumped to 0). */
 enum { BF_OBJECT = 3, BF_BLOCK = 7, BF_BYREF = 8, BF_WEAK = 16, BF_HELPER = 128 };
 MAC(_Block_object_assign) {     /* (void *dst, const void *src, flags) */
-    uint32_t f = a[2], src = a[1];
-    if ((f & BF_BYREF) && src) src = ((uint32_t *)P(src))[1];        /* the __block variable's forwarding pointer */
-    *(uint32_t *)P(a[0]) = src;
-    if ((f & ~BF_HELPER) == BF_OBJECT) { id o = O(src); if (o) [o retain]; }
+    uint32_t f = a[2] & ~BF_HELPER, src = a[1], *dst = P(a[0]);
+    if (f & BF_BYREF) *dst = src ? ((a[2] & BF_HELPER) ? ((uint32_t *)P(src))[1] : byref_copy32(src)) : 0;
+    else if (f == BF_BLOCK) *dst = (a[2] & BF_HELPER) ? src : blk_copy32(src);
+    else { *dst = src; if (f == BF_OBJECT && !(a[2] & BF_HELPER)) { id o = O(src); if (o) [o retain]; } }
     return 0;
 }
-MAC(_Block_object_dispose) { if ((a[1] & ~BF_HELPER) == BF_OBJECT) { id o = O(a[0]); if (o) [o release]; } return 0; }
+MAC(_Block_object_dispose) {    /* (const void *object, flags) */
+    uint32_t f = a[1] & ~BF_HELPER;
+    if (a[1] & BF_HELPER) return 0;
+    if (f & BF_BYREF) { if (a[0]) byref_release32(a[0]); }
+    else if (f == BF_BLOCK) blk_release32(a[0]);
+    else if (f == BF_OBJECT) { id o = O(a[0]); if (o) [o release]; }
+    return 0;
+}
+MAC(_Block_copy)    { return blk_copy32(a[0]); }
+MAC(_Block_release) { blk_release32(a[0]); return 0; }
 
 /* ---------------------------------------------------------------- Foundation and AppKit functions */
 MAC(NSAccessibilityUnignoredChildren)   { return H(NSAccessibilityUnignoredChildren(O(a[0]))); }
