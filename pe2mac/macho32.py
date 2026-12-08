@@ -499,13 +499,27 @@ class MRewriter(Rewriter):
             # added to it, and the result is jumped to. R holds the address the function took of itself, whichever
             # register that has moved to, so the value used is the function's own-address point, not a tracked register.
             if m in ('mov', 'add') and mem.index and mem.scale == 4 and mem.base and fn_pc is not None and ops[0].type == X.X86_OP_REG:
-                dst = ops[0].reg; seq = [self.insns.get(nxt)]
-                if seq[0] is not None:
-                    seq.append(self.insns.get(nxt + seq[0].size))
+                dst = ops[0].reg; seq = []; a = nxt
+                for _ in range(8):                # the instructions that follow, up to the jump
+                    q = self.insns.get(a)
+                    if q is None:
+                        break
+                    seq.append(q); a += q.size
                 is_jmp = lambda q: q is not None and q.mnemonic == 'jmp' and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst
                 is_add = lambda q: q is not None and q.mnemonic == 'add' and len(q.operands) == 2 and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst \
                     and q.operands[1].type == X.X86_OP_REG and q.operands[1].reg == mem.base
-                if (m == 'add' and dst == mem.base and is_jmp(seq[0])) or (m == 'mov' and is_add(seq[0]) and is_jmp(seq[1])):
+                def jmp_soon(qs):
+                    """the jump through dst, with only instructions that leave dst alone before it (a compiler may
+                    schedule the function's other work between the add and the jump: Scrivener's outliner does)"""
+                    for q in qs[:6]:
+                        if is_jmp(q):
+                            return True
+                        if q.mnemonic in ('jmp', 'ret', 'call') or q.mnemonic.startswith('j'):
+                            return False
+                        if q.operands and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst and q.mnemonic not in ('cmp', 'test', 'push'):
+                            return False
+                    return False
+                if (m == 'add' and dst == mem.base and jmp_soon(seq)) or (m == 'mov' and seq and is_add(seq[0]) and jmp_soon(seq[1:])):
                     tbl = (fn_pc + mem.disp) & 0xffffffff; bound = 0
                     for jj in range(i - 1, max(i - 12, -1), -1):          # "cmp index, n" then "ja": the table has n + 1 entries
                         pi = self.insns[order[jj]]
