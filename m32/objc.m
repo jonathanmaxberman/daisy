@@ -22,6 +22,8 @@
    selector name decides (time intervals, "Double", "LongLong" and file offsets keep 64 bits). Methods the program
    implements carry their own exact 32-bit encodings. */
 #import <Cocoa/Cocoa.h>
+#include <malloc/malloc.h>
+#include <mach/mach_vm.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <ffi/ffi.h>
@@ -347,6 +349,21 @@ static double rd_flt(const void *p, int s) { if (s == 4) return *(float *)p; if 
 static void wr_flt(void *p, int s, double v) { if (s == 4) *(float *)p = (float)v; else if (s == 8) *(double *)p = v; else { long double l = v; memcpy(p, &l, 10); } }
 
 static id block_in(uint32_t b32);
+/* a native pointer above 4 GB the program only holds and hands back (an NSModalSession, a context or info
+   pointer): it gets a low token of its own, a zeroed block, and the token turns back into the pointer on the way
+   out. Tokens are never freed: one per distinct pointer. */
+static hmap g_p2t, g_t2p;
+static uint32_t ptr_token(uint64_t v) {
+    uint64_t t; pthread_once(&g_once, lock_init); pthread_mutex_lock(&g_lock);
+    if (!hget(&g_p2t, v, &t)) { t = A32(lo_alloc(16, 1)); hput(&g_p2t, v, t); hput(&g_t2p, t, v); }
+    pthread_mutex_unlock(&g_lock); return (uint32_t)t;
+}
+static int is_token(uint32_t u) { uint64_t v; if (!u) return 0; pthread_mutex_lock(&g_lock); int f = hget(&g_t2p, u, &v); pthread_mutex_unlock(&g_lock); return f; }
+static uint64_t ptr_back(uint32_t u) {
+    uint64_t v; if (!u) return 0;
+    pthread_mutex_lock(&g_lock); int found = hget(&g_t2p, u, &v); pthread_mutex_unlock(&g_lock);
+    return found ? v : u;
+}
 static void to64(const tn *t, const uint8_t *s, uint8_t *d) {
     switch (t->k) {
     case K_INT: { int64_t v = rd_int(s, t->s32, t->sgn);
@@ -355,7 +372,8 @@ static void to64(const tn *t, const uint8_t *s, uint8_t *d) {
     case K_FLT: wr_flt(d, t->s64, rd_flt(s, t->s32)); break;
     case K_OBJ: { id o = t->blk ? block_in(*(uint32_t *)s) : O(*(uint32_t *)s); memcpy(d, &o, 8); break; }
     case K_SEL: { SEL x = sel64(*(uint32_t *)s); memcpy(d, &x, 8); break; }
-    case K_STR: case K_PTR: case K_FN: { uint64_t v = *(uint32_t *)s; memcpy(d, &v, 8); break; }
+    case K_STR: { uint64_t v = *(uint32_t *)s; memcpy(d, &v, 8); break; }
+    case K_PTR: case K_FN: { uint64_t v = ptr_back(*(uint32_t *)s); memcpy(d, &v, 8); break; }
     case K_ST: for (int i = 0; i < t->n; i++) to64(t->f[i], s + t->o32[i], d + t->o64[i]); break;
     case K_OPAQUE: memcpy(d, s, t->s32 < t->s64 ? t->s32 : t->s64); break;
     }
@@ -371,7 +389,7 @@ static void to32(const tn *t, const uint8_t *s, uint8_t *d) {
     case K_SEL: { SEL x; memcpy(&x, s, 8); *(uint32_t *)d = sel32(x); break; }
     case K_STR: { uint64_t v; memcpy(&v, s, 8); *(uint32_t *)d = v >> 32 ? low_copy((void *)v, strlen((char *)v) + 1) : (uint32_t)v; break; }
     case K_PTR: case K_FN: { uint64_t v; memcpy(&v, s, 8);
-        if (v >> 32) { fprintf(stderr, "m32 objc: a native pointer above 4 GB (%#llx) cannot be given to the program; it gets 0\n", v); v = 0; }
+        if (v >> 32) v = ptr_token(v);
         *(uint32_t *)d = (uint32_t)v; break; }
     case K_ST: for (int i = 0; i < t->n; i++) to32(t->f[i], s + t->o64[i], d + t->o32[i]); break;
     case K_OPAQUE: memcpy(d, s, t->s32 < t->s64 ? t->s32 : t->s64); break;
@@ -505,6 +523,24 @@ static int sel_part_is(const char *sel, int k, const char *name) {    /* the k-t
     size_t l = strlen(name);
     return sel && !strncmp(sel, name, l) && sel[l] == ':';
 }
+/* what an id * or SEL * argument points at when the native caller passes it in: AppKit gives the delegate method
+   menuHasKeyEquivalent:forEvent:target:action: two out-arguments it never set, so their contents are checked before
+   they are converted (an object the program knows, a heap or image address, a tagged pointer; a registered
+   selector) and anything else goes in as nil */
+static int readable(const void *p, size_t n) {
+    uint8_t b[16]; mach_vm_size_t got = 0;
+    return n <= sizeof b && mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(uintptr_t)p, n, (mach_vm_address_t)(uintptr_t)b, &got) == KERN_SUCCESS && got == n;
+}
+static int plausible_in(const tn *t, const void *p) {
+    uint64_t v; memcpy(&v, p, 8); if (!v) return 1;
+    if (t->k == K_SEL) return readable((void *)v, 1) && sel_isMapped((SEL)v);
+    if (t->k != K_OBJ) return 1;
+    if (v & 1) return 1;                                            /* a tagged pointer */
+    uint64_t h; pthread_mutex_lock(&g_lock); int known = hget(&g_o2h, v, &h); pthread_mutex_unlock(&g_lock);
+    if (known) return 1;
+    if (!readable((void *)v, 8)) return 0;
+    Dl_info di; return malloc_zone_from_ptr((void *)v) != NULL || dladdr((void *)v, &di);
+}
 static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
     pmeth *pm = ud; sig *g = pm->g;
     uint32_t w[160]; int n = 0; uint8_t *tmp = NULL, *bufs[4]; int nbuf = 0;
@@ -516,7 +552,7 @@ static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
         tn *t = g->a[i]; memset(&w[n], 0, 4 * words32(t));
         if (t->k == K_PTR && t->pt && needs_conv(t->pt)) {        /* a pointer to something shaped differently: a low copy */
             void *p = *(void **)av[i]; uint8_t *lo = NULL;
-            if (p) { lo = lo_alloc(t->pt->s32 + 4, 1); to32(t->pt, p, lo); }
+            if (p) { lo = lo_alloc(t->pt->s32 + 4, 1); if (plausible_in(t->pt, p)) to32(t->pt, p, lo); }
             w[n] = A32(lo);
         } else if (t->k == K_STR && i + 1 < g->n && g->a[i + 1]->k == K_INT && sel_part_is(sel_getName(pm->sel), i - 1, "length")
                    && (uintptr_t)*(char **)av[i] >> 32 && nbuf < 4) {
@@ -888,7 +924,7 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     for (int i = 2; i < last; i++) {
         tn *t = g->a[i]; void *dst = t->s64 <= 32 ? (void *)st[i] : (nb < 64 ? big[nb++] : st[i]);
         memset(dst, 0, t->s64 <= 32 ? 32 : 64);
-        if (t->k == K_PTR && t->pt && needs_conv(t->pt) && *w && nback < 16) {   /* an out (or in/out) pointer */
+        if (t->k == K_PTR && t->pt && needs_conv(t->pt) && *w && nback < 16 && !is_token(*w)) {   /* an out (or in/out) pointer; a token goes back as its native pointer */
             void *tmp = calloc(1, t->pt->s64 + 8);
             g_quiet = 1; to64(t->pt, P(*w), tmp); g_quiet = 0;
             back[nback].i = i; back[nback].lo = P(*w); back[nback].tmp = tmp; nback++;
