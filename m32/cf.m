@@ -296,6 +296,20 @@ MAC(NavDialogDispose)         { navdlg *d = nav_of(a[0]); if (d) { [d->panel rel
 /* ---- file references (FSRef is 80 opaque bytes in both views; FSCatalogInfo is packed the same way) ---- */
 MAC(FSPathMakeRef)   { Boolean d = 0; OSStatus r = FSPathMakeRef((const UInt8 *)S(0), P(a[1]), a[2] ? &d : NULL); if (a[2]) *(uint8_t *)P(a[2]) = d; return (uint32_t)r; }
 MAC(FSRefMakePath)   { return (uint32_t)FSRefMakePath(P(a[0]), P(a[1]), a[2]); }
+/* the File Manager on an FSRef the program holds: an opaque 80-byte record, the same in both views */
+static void put_bool(uint32_t p, Boolean b) { if (p) *(uint8_t *)P(p) = b; }
+MAC(FSIsAliasFile)    { Boolean al = 0, fo = 0; OSStatus r = FSIsAliasFile(P(a[0]), &al, &fo); put_bool(a[1], al); put_bool(a[2], fo); return (uint32_t)r; }
+MAC(FSCompareFSRefs)  { return (uint32_t)FSCompareFSRefs(P(a[0]), P(a[1])); }
+MAC(FSResolveAliasFileWithMountFlags) {   /* (FSRef *, Boolean resolveChains, Boolean *targetIsFolder, Boolean *wasAliased, mountFlags) */
+    Boolean fo = 0, al = 0; OSErr r = FSResolveAliasFileWithMountFlags(P(a[0]), a[1] & 0xff, &fo, &al, a[4]);
+    put_bool(a[2], fo); put_bool(a[3], al); return (uint32_t)(int32_t)r;
+}
+MAC(DetermineIfPathIsEnclosedByFolder) {  /* (short vRefNum, OSType folderType, const UInt8 *path, Boolean isRelative, Boolean *result) */
+    Boolean in = 0; OSErr r = DetermineIfPathIsEnclosedByFolder((FSVolumeRefNum)(int16_t)a[0], a[1], P(a[2]), a[3] & 0xff, &in);
+    put_bool(a[4], in); return (uint32_t)(int32_t)r;
+}
+MAC(GetDateTime)      { time_t n = time(NULL); struct tm lt; localtime_r(&n, &lt); if (a[0]) *(uint32_t *)P(a[0]) = (uint32_t)(n + lt.tm_gmtoff + 2082844800LL); return 0; }   /* local seconds since 1904 */
+MAC(FSCreateStringFromHFSUniStr) { CFStringRef s = FSCreateStringFromHFSUniStr(NULL, P(a[1])); return s ? H(s) : 0; }
 MAC(FSGetCatalogInfo) {
     /* FSGetCatalogInfo(ref, whichInfo, catalogInfo, outName, fsSpec, parentRef): no FSSpec in 64-bit */
     OSErr r = FSGetCatalogInfo(P(a[0]), a[1], P(a[2]), P(a[3]), NULL, P(a[5]));
