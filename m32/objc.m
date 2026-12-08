@@ -583,6 +583,48 @@ static pmeth *make_method(Class cls, uint32_t name32, uint32_t types32, uint32_t
 
 /* ---------------------------------------------------------------- messages from the program */
 static uint32_t *g_nsapp;
+/* for (x in collection) over a native collection: -countByEnumeratingWithState:objects:count: fills a state of
+   pointers (NSFastEnumerationState {state, itemsPtr, mutationsPtr, extra[5]}, 32 bytes in the program's view, 64 in
+   the native one) that no generic conversion can carry. The native enumeration runs on a 64-bit state of its own,
+   kept for the program's state block; the program gets a low array of handles for the items (the native side may
+   hand back more than the program's buffer holds, from its own storage) and a low word for the mutation count. */
+typedef struct { NSFastEnumerationState ns; uint32_t items, nitems, mut; } fenum;
+static uint32_t fast_enum(id self, uint32_t st32, uint32_t buf32, uint32_t len) {
+    static NSMutableDictionary *states; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t *s = P(st32);
+    pthread_mutex_lock(&lk);
+    if (!states) states = [NSMutableDictionary new];
+    NSValue *v = states[@(st32)]; fenum *f = v.pointerValue;
+    if (!f) { f = calloc(1, sizeof *f); states[@(st32)] = [NSValue valueWithPointer:f]; }
+    pthread_mutex_unlock(&lk);
+    if (!s[0]) { memset(&f->ns, 0, sizeof f->ns); }                  /* a new enumeration */
+    if (!f->mut) f->mut = A32(lo_alloc(4, 1));
+    __unsafe_unretained id tmp[64]; NSUInteger cap = len < 64 ? len : 64;
+    NSUInteger n = cap ? [self countByEnumeratingWithState:&f->ns objects:tmp count:cap] : 0;
+    if (n > f->nitems) { if (f->items) lo_free(P(f->items)); f->items = A32(lo_alloc(4 * (uint32_t)n, 1)); f->nitems = (uint32_t)n; }
+    for (NSUInteger i = 0; i < n; i++) ((uint32_t *)P(f->items))[i] = H(f->ns.itemsPtr[i]);
+    *(uint32_t *)P(f->mut) = f->ns.mutationsPtr ? (uint32_t)*f->ns.mutationsPtr : 0;
+    s[0] = n ? 1 : 0; s[1] = f->items; s[2] = f->mut;
+    (void)buf32;
+    return (uint32_t)n;
+}
+// With M32_TRACE, print the text a modal window shows, so a dialog can be read without a screenshot.
+static void dump_view(NSView *v, int depth) {
+    if (depth > 12) return;
+    NSString *t = nil;
+    if ([v isKindOfClass:[NSButton class]]) t = [(NSButton *)v title];
+    else if ([v isKindOfClass:[NSTextField class]]) t = [(NSTextField *)v stringValue];
+    else if ([v isKindOfClass:[NSTextView class]]) t = [[(NSTextView *)v textStorage] string];
+    if (t.length) fprintf(stderr, "m32 objc:   %*s%s: %s\n", depth * 2, "", class_getName([v class]), t.UTF8String);
+    for (NSView *s in v.subviews) dump_view(s, depth + 1);
+}
+static void dump_window(id w) {
+    if (![w isKindOfClass:[NSWindow class]]) return;
+    NSWindow *win = w;
+    fprintf(stderr, "m32 objc: modal window \"%s\" %.0fx%.0f\n", win.title.UTF8String, win.frame.size.width, win.frame.size.height);
+    dump_view(win.contentView, 1);
+}
+
 static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     uint8_t *retp = NULL;
     if (stret) { retp = P(a[0]); a++; }
@@ -608,6 +650,7 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         if (pm->fpret) return ret_double((double)m32_call_fp_in(pm->imp32, w, n, 1));
         return m32_call_in(pm->imp32, w, n, 1);
     }
+    if (sel == @selector(countByEnumeratingWithState:objects:count:)) return fast_enum(self, a[2], a[3], a[4]);
     sig *g = native_sig(look, sel, self);
     if (!g) {
         fprintf(stderr, "m32 objc: %s does not respond to %s; the program gets 0\n", class_getName(look), sel_getName(sel));
@@ -634,6 +677,9 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
                       : (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSend_stret : (void *)objc_msgSend);
     uint8_t rv[64] = {0}; id caught = nil;
     if (g_trace) fprintf(stderr, "m32 objc: %c[%s %s]\n", class_isMetaClass(look) ? '+' : '-', class_getName(look), sel_getName(sel));
+    if (g_trace && last > 2 && (sel == @selector(runModalForWindow:) || sel == @selector(beginSheet:modalForWindow:modalDelegate:didEndSelector:contextInfo:))) {
+        id w0; memcpy(&w0, av[2], 8); dump_window(w0);
+    }
     @try {
         if (g->var_kind) {
             vargs x = {0};
@@ -686,6 +732,42 @@ MAC(sel_isEqual)        { return a[0] == a[1]; }
 MAC(class_getName)      { Class c = (Class)O(a[0]); return c ? A32(lo_strdup(class_getName(c))) : 0; }
 MAC(object_getClass)    { id o = O(a[0]); return o ? H(object_getClass(o)) : 0; }
 MAC(object_getClassName){ id o = O(a[0]); return A32(lo_strdup(o ? object_getClassName(o) : "nil")); }
+/* Method swizzling (class_getInstanceMethod, method_exchangeImplementations, ...): a Method and an IMP the program
+   gets are stand-ins (m32_ph) for the native ones, which it only hands back to these functions. A program method is
+   already a native one (an ffi closure, see closure_fn), so swapping it with a framework method needs nothing more.
+   An IMP the program made itself (a function of its own) gets a closure like a program method's, typed by the
+   native method it joins or replaces, else by the encoding given (one method_getTypeEncoding returned: native). */
+static IMP imp_of(uint32_t h, Class cls, SEL s, const char *types) {
+    void *p = m32_hp(h);
+    int prog = 0;                /* the program's code, by the original address range of one of its images */
+    for (const m32_mod *const *m = m32_modules; *m; m++) if (h >= (*m)->lo && h < (*m)->hi) prog = 1;
+    if (!p || !prog) return (IMP)p;      /* a native IMP (some, like our closures, live in low memory) */
+    Method nm = cls ? class_getInstanceMethod(cls, s) : NULL;
+    const char *t64 = nm ? method_getTypeEncoding(nm) : types;
+    sig *g = t64 ? sig_parse(t64, 64, sel_getName(s), NULL) : NULL;
+    if (!g) { fprintf(stderr, "m32 objc: no types for the program's function %#x as %s\n", h, sel_getName(s)); return NULL; }
+    pmeth *pm = calloc(1, sizeof *pm);
+    pm->imp32 = h; pm->sel = s; pm->sel32 = sel32(s); pm->g = g; pm->cls = cls ? class_getName(cls) : "?";
+    pm->stret32 = g->ret->k == K_ST && !(g->ret->s32 == 1 || g->ret->s32 == 2 || g->ret->s32 == 4 || g->ret->s32 == 8);
+    pm->fpret = g->ret->k == K_FLT;
+    pm->cl = ffi_closure_alloc(sizeof(ffi_closure), &pm->code);
+    if (!pm->cl || ffi_prep_closure_loc(pm->cl, &g->cif, closure_fn, pm, pm->code) != FFI_OK) { fprintf(stderr, "m32 objc: no closure for %s\n", sel_getName(s)); return NULL; }
+    hput(&g_imps, (uint64_t)(uintptr_t)pm->code, (uint64_t)(uintptr_t)pm);
+    return (IMP)pm->code;
+}
+#define CLS(h) ((Class)O(h))
+static const char *native_types(Class c, SEL s, const char *given) { Method m = c ? class_getInstanceMethod(c, s) : NULL; return m ? method_getTypeEncoding(m) : given; }
+#define METH(h) ((Method)m32_hp(h))
+MAC(class_getInstanceMethod) { return m32_ph(class_getInstanceMethod(CLS(a[0]), sel64(a[1]))); }
+MAC(class_getClassMethod)    { return m32_ph(class_getClassMethod(CLS(a[0]), sel64(a[1]))); }
+MAC(class_getMethodImplementation) { return m32_ph((void *)class_getMethodImplementation(CLS(a[0]), sel64(a[1]))); }
+MAC(method_getImplementation) { return m32_ph((void *)method_getImplementation(METH(a[0]))); }
+MAC(method_getTypeEncoding)   { const char *e = method_getTypeEncoding(METH(a[0])); return e ? A32(lo_strdup(e)) : 0; }
+MAC(method_getName)           { return sel32(method_getName(METH(a[0]))); }
+MAC(method_exchangeImplementations) { method_exchangeImplementations(METH(a[0]), METH(a[1])); return 0; }
+MAC(method_setImplementation) { Method m = METH(a[0]); IMP i = imp_of(a[1], NULL, method_getName(m), method_getTypeEncoding(m)); return i ? m32_ph((void *)method_setImplementation(METH(a[0]), i)) : 0; }
+MAC(class_addMethod)     { IMP i = imp_of(a[2], CLS(a[0]), sel64(a[1]), S(3)); return i ? class_addMethod(CLS(a[0]), sel64(a[1]), i, native_types(CLS(a[0]), sel64(a[1]), S(3))) : 0; }
+MAC(class_replaceMethod) { IMP i = imp_of(a[2], CLS(a[0]), sel64(a[1]), S(3)); return i ? m32_ph((void *)class_replaceMethod(CLS(a[0]), sel64(a[1]), i, native_types(CLS(a[0]), sel64(a[1]), S(3)))) : 0; }
 MAC(class_respondsToSelector) { return class_respondsToSelector((Class)O(a[0]), sel64(a[1])); }
 MAC(NSClassFromString)  { return H(NSClassFromString(O(a[0]))); }
 MAC(NSStringFromClass)  { return H(NSStringFromClass((Class)O(a[0]))); }
@@ -1018,3 +1100,63 @@ uint32_t m32_objc_data(const char *name) {
 }
 /* a callbacks table passed by its 32-bit address: the native table it stands for, or NULL */
 void *m32_callbacks(uint32_t a) { if (!a) return NULL; uint32_t *v = P(a); if (v[7] != 0x6d333262) return NULL; void *p; memcpy(&p, v, 8); return p; }
+
+/* ---------------------------------------------------------------- property accessors and old-runtime helpers
+   The program's instance variables live in its handle block (the 32-bit object), so an offset the compiler gives
+   is into P(self). Object slots hold handles. */
+MAC(objc_getProperty) {     /* (self, _cmd, offset, atomic): retained and autoreleased, as the runtime does */
+    uint32_t v = *(uint32_t *)((uint8_t *)P(a[0]) + (int32_t)a[2]);
+    id o = O(v); if (o) [[o retain] autorelease];
+    return v;
+}
+MAC(objc_setProperty) {     /* (self, _cmd, offset, value, atomic, shouldCopy: 1 copy, 2 mutableCopy) */
+    uint32_t *slot = (uint32_t *)((uint8_t *)P(a[0]) + (int32_t)a[2]);
+    id nv = O(a[3]), old = O(*slot); uint8_t cp = a[5] & 0xff;
+    if (old == nv && !cp) return 0;
+    nv = cp == 2 ? [nv mutableCopy] : cp ? [nv copy] : [nv retain];
+    *slot = H(nv); [old release];
+    return 0;
+}
+MAC(objc_copyStruct)          { memmove(P(a[0]), P(a[1]), a[2]); return 0; }      /* (dest, src, size, atomic, hasStrong) */
+MAC(objc_assign_global)       { *(uint32_t *)P(a[1]) = a[0]; return a[0]; }       /* garbage-collection write barriers: plain stores */
+MAC(objc_assign_ivar)         { *(uint32_t *)((uint8_t *)P(a[1]) + (int32_t)a[2]) = a[0]; return a[0]; }
+MAC(objc_enumerationMutation) { m32_fatal("a collection was changed while the program enumerated it (%s)", object_getClassName(O(a[0]))); }
+/* The program's own blocks: helpers the compiler emits to copy and dispose of a captured variable. An object is
+   retained and released; another block or a __block variable is shared, not copied (blocks of the program are not
+   moved to the heap here). */
+enum { BF_OBJECT = 3, BF_BLOCK = 7, BF_BYREF = 8, BF_WEAK = 16, BF_HELPER = 128 };
+MAC(_Block_object_assign) {     /* (void *dst, const void *src, flags) */
+    uint32_t f = a[2], src = a[1];
+    if ((f & BF_BYREF) && src) src = ((uint32_t *)P(src))[1];        /* the __block variable's forwarding pointer */
+    *(uint32_t *)P(a[0]) = src;
+    if ((f & ~BF_HELPER) == BF_OBJECT) { id o = O(src); if (o) [o retain]; }
+    return 0;
+}
+MAC(_Block_object_dispose) { if ((a[1] & ~BF_HELPER) == BF_OBJECT) { id o = O(a[0]); if (o) [o release]; } return 0; }
+
+/* ---------------------------------------------------------------- Foundation and AppKit functions */
+MAC(NSAccessibilityUnignoredChildren)   { return H(NSAccessibilityUnignoredChildren(O(a[0]))); }
+MAC(NSAccessibilityUnignoredAncestor)   { return H(NSAccessibilityUnignoredAncestor(O(a[0]))); }
+MAC(NSAccessibilityUnignoredDescendant) { return H(NSAccessibilityUnignoredDescendant(O(a[0]))); }
+MAC(NSAccessibilityRoleDescription)     { return H(NSAccessibilityRoleDescription(O(a[0]), O(a[1]))); }
+MAC(NSAccessibilityRoleDescriptionForUIElement) { return H(NSAccessibilityRoleDescriptionForUIElement(O(a[0]))); }
+MAC(NSHomeDirectory)      { return H(NSHomeDirectory()); }
+MAC(NSTemporaryDirectory) { return H(NSTemporaryDirectory()); }
+MAC(NSFullUserName)       { return H(NSFullUserName()); }
+MAC(NSSearchPathForDirectoriesInDomains) { return H(NSSearchPathForDirectoriesInDomains((NSSearchPathDirectory)a[0], (NSSearchPathDomainMask)a[1], a[2] & 0xff)); }
+MAC(NSStringFromPoint) { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return H(NSStringFromPoint(NSMakePoint(x, y))); }
+MAC(NSStringFromRange) { return H(NSStringFromRange(NSMakeRange(a[0], a[1]))); }
+MAC(NSRangeFromString) { NSRange r = NSRangeFromString(O(a[0])); return (uint32_t)r.location | (uint64_t)(uint32_t)r.length << 32; }
+MAC(NSDefaultMallocZone) { return 0; }                 /* zones are gone: every zone is the default one */
+MAC(NSZoneMalloc)        { return A32(lo_alloc(a[1] ? a[1] : 1, 0)); }
+MAC(NSZoneFree)          { if (a[1]) lo_free(P(a[1])); return 0; }
+MAC(NSDisableScreenUpdates) { return 0; }             /* deprecated no-ops on current macOS */
+MAC(NSEnableScreenUpdates)  { return 0; }
+MAC(NSSetFocusRingStyle)    { NSSetFocusRingStyle((NSFocusRingPlacement)a[0]); return 0; }
+MAC(NSPerformService)       { return NSPerformService(O(a[0]), O(a[1])); }
+MAC(NSBeginAlertSheet) {    /* (title, default, alternate, other, docWindow, delegate, didEndSel, didDismissSel, contextInfo, format, ...) */
+    NSString *msg = a[9] ? O(m32_fmt_string(a[9], a + 10)) : nil;
+    NSBeginAlertSheet(O(a[0]), O(a[1]), O(a[2]), O(a[3]), O(a[4]), O(a[5]), a[6] ? sel64(a[6]) : NULL, a[7] ? sel64(a[7]) : NULL,
+                      P(a[8]), @"%@", msg ?: @"");
+    return 0;
+}

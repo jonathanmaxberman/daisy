@@ -105,6 +105,10 @@ class MachO:
         # defined symbols in code: what other images and the loader may call by name
         code_sects = {i + 1 for i, s in enumerate(self.sections) if s[5]}
         self.exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and s in code_sects and not t & 0xe0}
+        # defined external symbols in data: variables other images import through pointer slots (a framework's
+        # NSString constants: KBStylesManagerDidUpdateAvailableStylesNotification). Unbound, the importer read the
+        # bytes of a missing-function stub as the variable's value, so these constants came out nil.
+        self.data_exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and t & 0x01 and s not in code_sects and not t & 0xe0}
         # import stubs and pointer slots: address -> symbol name
         self.stubs, self.slots = {}, {}
         for s in self.msects:
@@ -629,12 +633,14 @@ class MRewriter(Rewriter):
         for a in sorted(img.xrelocs):                                 # '+name': the symbol's address is added to the word
             w(f'    .quad {self.prefix}_n{idx["+" + img.xrelocs[a]]}, {a:#x}\n')
         exps = [n for n in sorted(img.exports) if img.exports[n] in self.insns]
+        addr = dict(img.exports); addr.update(img.data_exports)
+        exps += sorted(n for n in img.data_exports if n not in img.exports)
         w('.section __TEXT,__cstring\n')
         for k, n in enumerate(exps):
             w(f'{self.prefix}_x{k}: .asciz "{n}"\n')
         w(f'.data\n.p2align 3\n{self.prefix}_exports:\n')
         for k, n in enumerate(exps):                                  # name, original address: other images bind to these
-            w(f'    .quad {self.prefix}_x{k}, {img.exports[n]:#x}\n')
+            w(f'    .quad {self.prefix}_x{k}, {addr[n]:#x}\n')
         entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
         w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {self.prefix}_text0, {entry}\n'
           f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots) + len(img.xrelocs)}\n'

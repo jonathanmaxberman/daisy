@@ -270,6 +270,15 @@ MAC(InstallEventHandler) {   /* (target, upp, count, specs, userData, EventHandl
 }
 MAC(AddEventTypesToHandler) { return (uint32_t)AddEventTypesToHandler(HP(a[0]), a[1], P(a[2])); }
 MAC(RemoveEventHandler)     { return 0; }
+/* global hot keys: (keyCode, modifiers, EventHotKeyID {signature, id} by value, target, options, EventHotKeyRef *out);
+   the hot key's event reaches the program's handler on the target like any other Carbon event */
+MAC(RegisterEventHotKey) {
+    EventHotKeyRef r = NULL; EventHotKeyID id = {a[2], a[3]};
+    OSStatus e = RegisterEventHotKey(a[0], a[1], id, HP(a[4]), a[5], &r);
+    if (a[6]) *(uint32_t *)P(a[6]) = e ? 0 : PH(r);
+    return (uint32_t)e;
+}
+MAC(UnregisterEventHotKey)  { return a[0] ? (uint32_t)UnregisterEventHotKey(HP(a[0])) : (uint32_t)paramErr; }
 MAC(InstallStandardEventHandler) { if (target_win(a[0])) return 0; return (uint32_t)x_InstallStandardEventHandler(HP(a[0])); }
 MAC(CallNextEventHandler)   { if (a[0] == OUR_CALLREF) return (uint32_t)eventNotHandledErr; return (uint32_t)CallNextEventHandler(HP(a[0]), HP(a[1])); }
 MAC(CreateEvent) {          /* (allocator, class, kind, EventTime when, attributes, EventRef *out) */

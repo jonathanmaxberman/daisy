@@ -287,3 +287,51 @@ MAC(_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm) {
     if (pos > size) return a[0]; if (n > size - pos) n = size - pos;
     char *d = ls_data(s); memmove(d + pos, d + pos + n, size - pos - n); ls_set_size(s, size - n); return a[0];
 }
+
+/* ---------------------------------------------------------------- AppKit geometry and simple drawing
+   NSRect/NSPoint/NSSize by value are 4/2/2 floats on the stack. An NSRect result goes through a hidden pointer
+   (a[0], popped by the callee); an NSPoint, NSSize or NSRange result comes back in edx:eax. */
+static inline NSRect NR(const uint32_t *a, int i) { return NSMakeRect(FL(a, i), FL(a, i + 1), FL(a, i + 2), FL(a, i + 3)); }
+static inline NSPoint NPT(const uint32_t *a, int i) { return NSMakePoint(FL(a, i), FL(a, i + 1)); }
+static inline NSSize NSZ(const uint32_t *a, int i) { return NSMakeSize(FL(a, i), FL(a, i + 1)); }
+static void put_rect(uint32_t p, NSRect r) { float *f = P(p); if (f) { f[0] = r.origin.x; f[1] = r.origin.y; f[2] = r.size.width; f[3] = r.size.height; } }
+static uint64_t ret_pair(float x, float y) { uint32_t u, v; memcpy(&u, &x, 4); memcpy(&v, &y, 4); return u | (uint64_t)v << 32; }
+static uint64_t ret_range(NSRange r) { return (uint32_t)r.location | (uint64_t)(uint32_t)r.length << 32; }
+
+MAC(NSEqualRects)       { return NSEqualRects(NR(a, 0), NR(a, 4)); }
+MAC(NSEqualPoints)      { return NSEqualPoints(NPT(a, 0), NPT(a, 2)); }
+MAC(NSEqualSizes)       { return NSEqualSizes(NSZ(a, 0), NSZ(a, 2)); }
+MAC(NSContainsRect)     { return NSContainsRect(NR(a, 0), NR(a, 4)); }
+MAC(NSIntersectsRect)   { return NSIntersectsRect(NR(a, 0), NR(a, 4)); }
+MAC(NSPointInRect)      { return NSPointInRect(NPT(a, 0), NR(a, 2)); }
+MAC(NSMouseInRect)      { return NSMouseInRect(NPT(a, 0), NR(a, 2), a[6] & 0xff); }
+PE2_REG(mac, NSIntersectionRect, 4, 0, 0) { put_rect(a[0], NSIntersectionRect(NR(a, 1), NR(a, 5))); return a[0]; }
+PE2_REG(mac, NSUnionRect, 4, 0, 0)        { put_rect(a[0], NSUnionRect(NR(a, 1), NR(a, 5))); return a[0]; }
+PE2_REG(mac, NSInsetRect, 4, 0, 0)        { put_rect(a[0], NSInsetRect(NR(a, 1), FL(a, 5), FL(a, 6))); return a[0]; }
+PE2_REG(mac, NSOffsetRect, 4, 0, 0)       { put_rect(a[0], NSOffsetRect(NR(a, 1), FL(a, 5), FL(a, 6))); return a[0]; }
+PE2_REG(mac, NSIntegralRect, 4, 0, 0)     { put_rect(a[0], NSIntegralRect(NR(a, 1))); return a[0]; }
+PE2_REG(mac, NSRectFromString, 4, 0, 0)   { put_rect(a[0], NSRectFromString(O(a[1]))); return a[0]; }
+MAC(NSDivideRect) {         /* (rect, NSRect *slice, NSRect *remainder, amount, edge) */
+    NSRect s, r; NSDivideRect(NR(a, 0), &s, &r, FL(a, 6), (NSRectEdge)a[7]);
+    put_rect(a[4], s); put_rect(a[5], r); return 0;
+}
+MAC(NSPointFromString)  { NSPoint p = NSPointFromString(O(a[0])); return ret_pair(p.x, p.y); }
+MAC(NSSizeFromString)   { NSSize s = NSSizeFromString(O(a[0])); return ret_pair(s.width, s.height); }
+MAC(NSStringFromRect)   { return H(NSStringFromRect(NR(a, 0))); }
+MAC(NSIntersectionRange) { return ret_range(NSIntersectionRange(NSMakeRange(a[0], a[1]), NSMakeRange(a[2], a[3]))); }
+MAC(NSUnionRange)       { return ret_range(NSUnionRange(NSMakeRange(a[0], a[1]), NSMakeRange(a[2], a[3]))); }
+MAC(NSRectFill)         { NSRectFill(NR(a, 0)); return 0; }
+MAC(NSRectFillUsingOperation) { NSRectFillUsingOperation(NR(a, 0), (NSCompositingOperation)a[4]); return 0; }
+MAC(NSFrameRect)        { NSFrameRect(NR(a, 0)); return 0; }
+MAC(NSFrameRectWithWidth) { NSFrameRectWithWidth(NR(a, 0), FL(a, 4)); return 0; }
+MAC(NSDrawTiledRects) {     /* (bounds, clip, const NSRectEdge *sides, const CGFloat *grays, count): the result rect is dropped */
+    uint32_t n = a[10]; const int32_t *s32 = P(a[8]); const float *g32 = P(a[9]);
+    if (n > 64 || !s32 || !g32) return 0;
+    NSRectEdge sides[64]; CGFloat grays[64];
+    for (uint32_t i = 0; i < n; i++) sides[i] = (NSRectEdge)s32[i], grays[i] = g32[i];
+    NSDrawTiledRects(NR(a, 0), NR(a, 4), sides, grays, n); return 0;
+}
+MAC(NSDrawThreePartImage) { /* (frame, start, fill, end, vertical, op, alpha, flipped) */
+    NSDrawThreePartImage(NR(a, 0), O(a[4]), O(a[5]), O(a[6]), a[7] & 0xff, (NSCompositingOperation)a[8], FL(a, 9), a[10] & 0xff);
+    return 0;
+}

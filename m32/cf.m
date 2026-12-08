@@ -3,6 +3,7 @@
    (objc.m). Sizes that changed between the two views (CFIndex, long, CGFloat, ByteCount) are converted here. */
 #import <Cocoa/Cocoa.h>
 #include <Carbon/Carbon.h>
+#include <pthread.h>
 #include "m32.h"
 
 #define O(h) ((id)m32_o(h))
@@ -389,6 +390,30 @@ MAC(CFDictionaryCreate) {  /* (alloc, keys[], values[], count, keyCallBacks, val
     CFDictionaryRef d = CFDictionaryCreate(NULL, k, v, n, a[4] ? &kCFTypeDictionaryKeyCallBacks : NULL, a[5] ? &kCFTypeDictionaryValueCallBacks : NULL);
     free(k); free(v); return H(d);
 }
+MAC(CFDictionaryCreateMutable) {   /* (alloc, capacity, keyCallBacks, valueCallBacks) */
+    return H(CFDictionaryCreateMutable(NULL, i32(a[1]), a[2] ? &kCFTypeDictionaryKeyCallBacks : NULL, a[3] ? &kCFTypeDictionaryValueCallBacks : NULL));
+}
+MAC(CFDictionarySetValue) { CFDictionarySetValue((CFMutableDictionaryRef)CF(a[0]), CF(a[1]), CF(a[2])); return 0; }
+MAC(CFSetCreateMutable) { return H(CFSetCreateMutable(NULL, i32(a[1]), a[2] ? &kCFTypeSetCallBacks : NULL)); }
+MAC(CFSetAddValue)      { CFSetAddValue((CFMutableSetRef)CF(a[0]), CF(a[1])); return 0; }
+MAC(CFSetRemoveValue)   { CFSetRemoveValue((CFMutableSetRef)CF(a[0]), CF(a[1])); return 0; }
+MAC(CFSetContainsValue) { return ret_bool(CFSetContainsValue(CF(a[0]), CF(a[1]))); }
+MAC(CFSetGetCount)      { return (uint32_t)CFSetGetCount(CF(a[0])); }
+MAC(CFRunLoopGetMain)    { return H(CFRunLoopGetMain()); }
+MAC(CFRunLoopGetCurrent) { return H(CFRunLoopGetCurrent()); }
+MAC(CFLocaleCopyCurrent) { return H(CFLocaleCopyCurrent()); }
+MAC(CFMakeCollectable)   { return a[0]; }       /* no garbage collector: the object as it is */
+MAC(CFUUIDCreate)        { return H(CFUUIDCreate(NULL)); }
+MAC(CFUUIDCreateString)  { return H(CFUUIDCreateString(NULL, CF(a[1]))); }
+MAC(CFStringAppendCharacters) { CFStringAppendCharacters((CFMutableStringRef)CF(a[0]), P(a[1]), i32(a[2])); return 0; }
+MAC(CFStringCapitalize)  { CFStringCapitalize((CFMutableStringRef)CF(a[0]), a[1] ? CF(a[1]) : NULL); return 0; }
+MAC(CFStringConvertNSStringEncodingToEncoding) { return (uint32_t)CFStringConvertNSStringEncodingToEncoding(a[0]); }
+MAC(CFURLCreateStringByAddingPercentEscapes) {   /* (alloc, string, leaveUnescaped, toEscape, encoding) */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return H(CFURLCreateStringByAddingPercentEscapes(NULL, CF(a[1]), a[2] ? CF(a[2]) : NULL, a[3] ? CF(a[3]) : NULL, a[4]));
+#pragma clang diagnostic pop
+}
 MAC(CFDictionaryGetValue) { return H(CFDictionaryGetValue(CF(a[0]), CF(a[1]))); }
 MAC(CFPropertyListCreateXMLData) { return H(CFPropertyListCreateData(NULL, CF(a[1]), kCFPropertyListXMLFormat_v1_0, 0, NULL)); }
 MAC(CFPreferencesCopyAppValue) { return H(CFPreferencesCopyAppValue(CF(a[0]), CF(a[1]))); }
@@ -431,3 +456,65 @@ MAC(AEGetParamPtr)   { return (uint32_t)errAEDescNotFound; }
 SR_NONE(SROpenRecognitionSystem) SR_NONE(SRNewRecognizer) SR_NONE(SRNewLanguageModel) SR_NONE(SRAddText) SR_NONE(SREmptyLanguageObject)
 SR_NONE(SRGetIndexedItem) SR_NONE(SRGetProperty) SR_NONE(SRSetProperty) SR_NONE(SRSetLanguageModel) SR_NONE(SRStartListening)
 SR_NONE(SRStopListening) SR_NONE(SRReleaseObject)
+
+/* ---------------------------------------------------------------- more CoreFoundation (Scrivener)
+   The NoCopy creators copy: the program's buffer may move or be freed under a native object that kept it. */
+MAC(CFArrayCreate) {        /* (alloc, const void *values[] of handles, count, callbacks) */
+    int32_t n = i32(a[2]); if (n < 0) n = 0;
+    const void **v = calloc(n ? n : 1, sizeof *v); const uint32_t *h = P(a[1]);
+    for (int32_t i = 0; i < n; i++) v[i] = CF(h[i]);
+    CFArrayRef r = CFArrayCreate(NULL, v, n, arr_cb(a[3])); free(v);
+    return H(r);
+}
+MAC(CFArrayAppendArray)    { CFArrayAppendArray((CFMutableArrayRef)CF(a[0]), CF(a[1]), CFRangeMake(i32(a[2]), i32(a[3]))); return 0; }
+MAC(CFBooleanGetValue)     { return ret_bool(CFBooleanGetValue(CF(a[0]))); }
+MAC(CFCopyTypeIDDescription) { return H(CFCopyTypeIDDescription(a[0])); }
+MAC(CFDataCreateCopy)      { return H(CFDataCreateCopy(NULL, CF(a[1]))); }
+MAC(CFDataCreateWithBytesNoCopy) { return H(CFDataCreate(NULL, P(a[1]), i32(a[2]))); }
+MAC(CFStringCreateWithCStringNoCopy)     { return H(CFStringCreateWithCString(NULL, S(1), a[2])); }
+MAC(CFStringCreateWithCharactersNoCopy)  { return H(CFStringCreateWithCharacters(NULL, P(a[1]), i32(a[2]))); }
+MAC(CFStringCreateByCombiningStrings)    { return H(CFStringCreateByCombiningStrings(NULL, CF(a[1]), CF(a[2]))); }
+MAC(CFStringGetFileSystemRepresentation) { return ret_bool(CFStringGetFileSystemRepresentation(CF(a[0]), P(a[1]), i32(a[2]))); }
+MAC(CFStringGetMaximumSizeOfFileSystemRepresentation) { return (uint32_t)CFStringGetMaximumSizeOfFileSystemRepresentation(CF(a[0])); }
+MAC(CFDateFormatterCreate) { return H(CFDateFormatterCreate(NULL, CF(a[1]), (CFDateFormatterStyle)i32(a[2]), (CFDateFormatterStyle)i32(a[3]))); }
+MAC(CFDateFormatterCreateStringWithDate) { return H(CFDateFormatterCreateStringWithDate(NULL, CF(a[1]), CF(a[2]))); }
+MAC(CFDictionaryContainsKey)   { return ret_bool(CFDictionaryContainsKey(CF(a[0]), CF(a[1]))); }
+MAC(CFDictionaryCreateCopy)    { return H(CFDictionaryCreateCopy(NULL, CF(a[1]))); }
+MAC(CFDictionaryCreateMutableCopy) { return H(CFDictionaryCreateMutableCopy(NULL, i32(a[1]), CF(a[2]))); }
+MAC(CFDictionaryGetCount)      { return (uint32_t)CFDictionaryGetCount(CF(a[0])); }
+MAC(CFDictionaryGetTypeID)     { return (uint32_t)CFDictionaryGetTypeID(); }
+MAC(CFDictionaryRemoveValue)   { CFDictionaryRemoveValue((CFMutableDictionaryRef)CF(a[0]), CF(a[1])); return 0; }
+MAC(CFGetAllocator)            { return 0; }          /* the default allocator, which is what 0 means */
+MAC(CFURLCopyLastPathComponent) { return H(CFURLCopyLastPathComponent(CF(a[0]))); }
+MAC(CFURLCopyScheme)           { return H(CFURLCopyScheme(CF(a[0]))); }
+MAC(CFURLCreateCopyAppendingPathComponent) { return H(CFURLCreateCopyAppendingPathComponent(NULL, CF(a[1]), CF(a[2]), a[3] & 0xff)); }
+MAC(CFBundleCreateBundlesFromDirectory) { return H(CFBundleCreateBundlesFromDirectory(NULL, CF(a[1]), CF(a[2]))); }
+
+/* notification centers: the program's callback (center, observer, name, object, userInfo) is called through a native
+   one; the observer is the program's pointer, kept as the key the program removes it by */
+typedef struct cfobs { uint32_t fn, observer, center; struct cfobs *next; } cfobs;
+static cfobs *g_cfobs; static pthread_mutex_t g_cfobs_lk = PTHREAD_MUTEX_INITIALIZER;
+static void cfnote(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object, CFDictionaryRef info) {
+    cfobs *o = observer;
+    uint32_t w[5] = {o->center, o->observer, H(name), H(object), H(info)};
+    m32_call(o->fn, w, 5);
+}
+MAC(CFNotificationCenterGetDistributedCenter) { return H(CFNotificationCenterGetDistributedCenter()); }
+MAC(CFNotificationCenterAddObserver) {    /* (center, observer, callback, name, object, suspensionBehavior) */
+    cfobs *o = calloc(1, sizeof *o); o->fn = a[2]; o->observer = a[1]; o->center = a[0];
+    pthread_mutex_lock(&g_cfobs_lk); o->next = g_cfobs; g_cfobs = o; pthread_mutex_unlock(&g_cfobs_lk);
+    CFNotificationCenterAddObserver(CF(a[0]), o, cfnote, CF(a[3]), CF(a[4]), (CFNotificationSuspensionBehavior)a[5]);
+    return 0;
+}
+static void cfobs_remove(uint32_t center, uint32_t observer, CFStringRef name, const void *object, int every) {
+    pthread_mutex_lock(&g_cfobs_lk);
+    for (cfobs *o = g_cfobs; o; o = o->next)
+        if (o->center == center && o->observer == observer) {
+            if (every) CFNotificationCenterRemoveEveryObserver(CF(center), o);
+            else CFNotificationCenterRemoveObserver(CF(center), o, name, object);
+        }
+    pthread_mutex_unlock(&g_cfobs_lk);           /* the records stay: a notification already queued may still name one */
+}
+MAC(CFNotificationCenterRemoveObserver)      { cfobs_remove(a[0], a[1], CF(a[2]), CF(a[3]), 0); return 0; }
+MAC(CFNotificationCenterRemoveEveryObserver) { cfobs_remove(a[0], a[1], NULL, NULL, 1); return 0; }
+MAC(CFNotificationCenterPostNotification)    { CFNotificationCenterPostNotification(CF(a[0]), CF(a[1]), CF(a[2]), CF(a[3]), a[4] & 0xff); return 0; }
