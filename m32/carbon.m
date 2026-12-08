@@ -642,6 +642,9 @@ MAC(FPIsFontPanelVisible)   { return [NSFontPanel sharedFontPanelExists] && [NSF
 MAC(SetFontInfoForSelection){ return 0; }
 MAC(GetProcessBundleLocation) { CFURLRef u = CFBundleCopyBundleURL(CFBundleGetMainBundle()); Boolean ok = u && CFURLGetFSRef(u, P(a[1])); if (u) CFRelease(u); return ok ? 0 : (uint32_t)fnfErr; }
 MAC(GetIconRefFromFile)     { if (a[1]) *(uint32_t *)P(a[1]) = 0; return (uint32_t)fnfErr; }
+/* (ref, name length, name, which info, info, usage, IconRef *, SInt16 *label): no icon, as above (Growl, in
+   Scrivener, asks for the app's own icon and goes on without one) */
+MAC(GetIconRefFromFileInfo) { if (a[6]) *(uint32_t *)P(a[6]) = 0; if (a[7]) *(int16_t *)P(a[7]) = 0; return (uint32_t)fnfErr; }
 MAC(FSNewAlias)             { if (a[2]) *(uint32_t *)P(a[2]) = 0; return (uint32_t)paramErr; }
 MAC(FSResolveAlias)         { return (uint32_t)fnfErr; }
 MAC(CloseComponent)         { return 0; }

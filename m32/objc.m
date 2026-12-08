@@ -497,9 +497,14 @@ static void sync_mirrors(id o) {
             if (v) { *(uint32_t *)((uint8_t *)P(h) + pc->mir[i].off) = H(v); object_setIvar(o, pc->mir[i].iv, nil); TR("outlet %s.%s\n", class_getName(c), ivar_getName(pc->mir[i].iv)); }
         }
 }
+static int sel_part_is(const char *sel, int k, const char *name) {    /* the k-th part of a selector is name: */
+    for (; k > 0 && sel; k--) { sel = strchr(sel, ':'); if (sel) sel++; }
+    size_t l = strlen(name);
+    return sel && !strncmp(sel, name, l) && sel[l] == ':';
+}
 static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
     pmeth *pm = ud; sig *g = pm->g;
-    uint32_t w[160]; int n = 0; uint8_t *tmp = NULL;
+    uint32_t w[160]; int n = 0; uint8_t *tmp = NULL, *bufs[4]; int nbuf = 0;
     (void)cif;
     if (pm->stret32) { tmp = lo_alloc(g->ret->s32 + 4, 1); w[n++] = A32(tmp); }
     sync_mirrors(*(id *)av[0]);
@@ -510,6 +515,13 @@ static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
             void *p = *(void **)av[i]; uint8_t *lo = NULL;
             if (p) { lo = lo_alloc(t->pt->s32 + 4, 1); to32(t->pt, p, lo); }
             w[n] = A32(lo);
+        } else if (t->k == K_STR && i + 1 < g->n && g->a[i + 1]->k == K_INT && sel_part_is(sel_getName(pm->sel), i - 1, "length")
+                   && (uintptr_t)*(char **)av[i] >> 32 && nbuf < 4) {
+            /* a buffer whose length follows it, not a C string: showPackedGlyphs:length:... gives glyph bytes, zeros
+               among them (copied up to the first zero, Scrivener's editor drew its text as the wrong glyphs) */
+            uint64_t len = (uint64_t)rd_int(av[i + 1], g->a[i + 1]->s64, 0);
+            uint8_t *d = lo_alloc((uint32_t)len + 1, 1); memcpy(d, *(char **)av[i], len);
+            w[n] = A32(d); bufs[nbuf++] = d;
         } else to32(t, av[i], (uint8_t *)&w[n]);
         n += words32(t);
     }
@@ -523,6 +535,7 @@ static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
         else if (rt->k == K_INT) { int64_t v = rd_int(&r, rt->s32, rt->sgn); if (rt->s32 == 4 && rt->s64 == 8 && (uint32_t)v == 0x7fffffff) v = INT64_MAX; memcpy(ret, &v, 8); }
         else { uint64_t z = 0; to64(rt, (uint8_t *)&r, (uint8_t *)&z); memcpy(ret, &z, 8); }
     }
+    while (nbuf) lo_free(bufs[--nbuf]);
     /* pointer arguments copied low: their contents go back */
     for (int i = 2, k = pm->stret32 + 2; i < g->n; k += words32(g->a[i]), i++) {
         tn *t = g->a[i];
