@@ -646,6 +646,23 @@ MAC(GetIconRefFromFile)     { if (a[1]) *(uint32_t *)P(a[1]) = 0; return (uint32
    Scrivener, asks for the app's own icon and goes on without one) */
 MAC(GetIconRefFromFileInfo) { if (a[6]) *(uint32_t *)P(a[6]) = 0; if (a[7]) *(int16_t *)P(a[7]) = 0; return (uint32_t)fnfErr; }
 MAC(ReleaseIconRef)     { return 0; }   /* GetIconRefFromFileInfo hands out none */
+
+/* keyboard layouts, for naming a key code (ShortcutRecorder): the layout data reaches the program as a low copy
+   (CFDataGetBytePtr), which UCKeyTranslate reads in place: a 'uchr' layout is offsets, the same in both views */
+MAC(TISCopyCurrentKeyboardInputSource)                   { return H(TISCopyCurrentKeyboardInputSource()); }
+MAC(TISCopyCurrentKeyboardLayoutInputSource)             { return H(TISCopyCurrentKeyboardLayoutInputSource()); }
+MAC(TISCopyCurrentASCIICapableKeyboardLayoutInputSource) { return H(TISCopyCurrentASCIICapableKeyboardLayoutInputSource()); }
+MAC(TISGetInputSourceProperty) {
+    if (!a[0]) return 0;
+    return H(TISGetInputSourceProperty((TISInputSourceRef)m32_o(a[0]), (CFStringRef)m32_o(a[1])));
+}
+MAC(LMGetKbdType) { return LMGetKbdType(); }
+MAC(UCKeyTranslate) {   /* UniCharCount is 4 bytes here, 8 natively */
+    UniCharCount n = 0;
+    OSStatus r = UCKeyTranslate(P(a[0]), (UInt16)a[1], (UInt16)a[2], a[3], a[4], a[5], P(a[6]), a[7], &n, P(a[9]));
+    if (a[8]) *(uint32_t *)P(a[8]) = (uint32_t)n;
+    return (uint32_t)r;
+}
 MAC(FSNewAlias)             { if (a[2]) *(uint32_t *)P(a[2]) = 0; return (uint32_t)paramErr; }
 MAC(FSResolveAlias)         { return (uint32_t)fnfErr; }
 MAC(CloseComponent)         { return 0; }
