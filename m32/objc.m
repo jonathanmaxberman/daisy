@@ -810,23 +810,24 @@ static void dump_window(id w) {
 typedef struct { sig *g; void *fn; uint8_t *rv; void **av; int last; const uint32_t *w; Class look; SEL sel; id caught; } ncall;
 static void native_call(void *p) {
     ncall *c = p; sig *g = c->g;
+    vargs *xp = NULL;       /* 12 KB: on the heap, and only for a variadic call, as this runs nested many deep */
     @try {
         if (g->var_kind) {
-            vargs x = {0};
-            for (int i = 0; i < c->last; i++) va_add(&x, g->a[i]->ft, 0), memcpy(&x.store[i], c->av[i], 8);
-            if (g->var_kind == 1 && c->last > 2) { id f; memcpy(&f, c->av[c->last - 1], 8); if (f) va_format(&x, [f UTF8String], c->w); }
+            vargs *x = xp = calloc(1, sizeof *xp);
+            for (int i = 0; i < c->last; i++) va_add(x, g->a[i]->ft, 0), memcpy(&x->store[i], c->av[i], 8);
+            if (g->var_kind == 1 && c->last > 2) { id f; memcpy(&f, c->av[c->last - 1], 8); if (f) va_format(x, [f UTF8String], c->w); }
             else if (g->var_kind == 2) {      /* objects until nil; the native list always ends with one */
-                for (int k = 0; c->w[k] && x.n < VA_MAX - 1; k++) va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)O(c->w[k]));
-                va_add(&x, &ffi_type_pointer, 0);
+                for (int k = 0; c->w[k] && x->n < VA_MAX - 1; k++) va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)O(c->w[k]));
+                va_add(x, &ffi_type_pointer, 0);
             }
             else if (g->var_kind == 3) {        /* after the first color: a location (a CGFloat, promoted to double) and a color, until nil */
-                for (int k = 0; x.n < VA_MAX - 3; ) {
-                    uint64_t d; memcpy(&d, &c->w[k], 8); va_add(&x, &ffi_type_double, d); k += 2;
-                    id o = O(c->w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; k++;
+                for (int k = 0; x->n < VA_MAX - 3; ) {
+                    uint64_t d; memcpy(&d, &c->w[k], 8); va_add(x, &ffi_type_double, d); k += 2;
+                    id o = O(c->w[k]); va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; k++;
                 }
             }
             ffi_cif cif;
-            if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, c->last, x.n, g->ret->ft, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(c->fn), c->rv, x.v);
+            if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, c->last, x->n, g->ret->ft, x->t) == FFI_OK) ffi_call(&cif, FFI_FN(c->fn), c->rv, x->v);
         } else ffi_call(&g->cif, FFI_FN(c->fn), c->rv, c->av);
     } @catch (id e) {
         if (m32_try_top) c->caught = e;      /* the program catches it: thrown into its @try once msg_send is done */
@@ -837,7 +838,9 @@ static void native_call(void *p) {
         }
         memset(c->rv, 0, 64);
     }
+    free(xp);
 }
+
 static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     uint8_t *retp = NULL;
     if (stret) { retp = P(a[0]); a++; }
