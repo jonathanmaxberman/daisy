@@ -20,6 +20,12 @@ static uint32_t own(CFTypeRef o) { return o ? H(o) : 0; }   /* a created object:
 
 /* ---------------------------------------------------------------- paths */
 MAC(CGWindowLevelForKey)       { return (uint32_t)CGWindowLevelForKey((CGWindowLevelKey)a[0]); }   /* an int32 level: the same keys and levels */
+/* display fades, as around a full-screen switch: a token is a uint32 on both sides */
+MAC(CGAcquireDisplayFadeReservation) { CGDisplayFadeReservationToken t = 0; CGError e = CGAcquireDisplayFadeReservation(FL(a, 0), &t); if (a[1]) *(uint32_t *)P(a[1]) = t; return (uint32_t)e; }
+MAC(CGReleaseDisplayFadeReservation) { return (uint32_t)CGReleaseDisplayFadeReservation(a[0]); }
+MAC(CGDisplayFade) { return (uint32_t)CGDisplayFade(a[0], FL(a, 1), FL(a, 2), FL(a, 3), FL(a, 4), FL(a, 5), FL(a, 6), a[7]); }
+MAC(CGMainDisplayID)          { return CGMainDisplayID(); }
+MAC(CGDisplayPixelsHigh)      { return (uint32_t)CGDisplayPixelsHigh(a[0]); }
 MAC(CGContextBeginPath)        { CGContextBeginPath(CGC(0)); return 0; }
 MAC(CGContextClosePath)        { CGContextClosePath(CGC(0)); return 0; }
 MAC(CGContextMoveToPoint)      { CGContextMoveToPoint(CGC(0), FL(a, 1), FL(a, 2)); return 0; }
@@ -90,6 +96,7 @@ MAC(CGColorCreateGenericGray)  { return own(CGColorCreateGenericGray(FL(a, 0), F
 MAC(CGColorCreate)             { CGFloat q[5]; colours(P(a[1]), q, 5); return own(CGColorCreate((CGColorSpaceRef)m32_o(a[0]), q)); }
 MAC(CGColorRelease)            { if (a[0]) CFRelease(CF(a[0])); return 0; }
 MAC(CGColorSpaceCreateWithName) { return own(CGColorSpaceCreateWithName((CFStringRef)O(a[0]))); }
+MAC(CGColorSpaceGetNumberOfComponents) { return (uint32_t)CGColorSpaceGetNumberOfComponents((CGColorSpaceRef)m32_o(a[0])); }
 /* a ColorSync profile only ever named the generic RGB space here (CMOpenProfile with the system profile) */
 MAC(CMOpenProfile)             { if (a[0]) *(uint32_t *)P(a[0]) = 0x434d5052; return 0; }
 MAC(CMCloseProfile)            { return 0; }
@@ -148,6 +155,7 @@ MAC(CTLineGetTypographicBounds) {  /* (line, CGFloat *ascent, *descent, *leading
     return ret_double(w);
 }
 PE2_REG(mac, CTLineGetImageBounds, 4, 0, 0) { CGRect r = CTLineGetImageBounds((CTLineRef)O(a[1]), CGC(2)); float *o = P(a[0]); o[0] = r.origin.x; o[1] = r.origin.y; o[2] = r.size.width; o[3] = r.size.height; return a[0]; }
+PE2_REG(mac, CGContextGetClipBoundingBox, 4, 0, 0) { CGRect r = CGContextGetClipBoundingBox(CGC(1)); float *o = P(a[0]); o[0] = r.origin.x; o[1] = r.origin.y; o[2] = r.size.width; o[3] = r.size.height; return a[0]; }
 MAC(CTLineGetStringIndexForPosition) { return (uint32_t)CTLineGetStringIndexForPosition((CTLineRef)O(a[0]), CGPointMake(FL(a, 1), FL(a, 2))); }
 MAC(CTLineGetOffsetForStringIndex) { CGFloat s = 0; double x = CTLineGetOffsetForStringIndex((CTLineRef)O(a[0]), (CFIndex)(int32_t)a[1], &s); if (a[2]) *(float *)P(a[2]) = (float)s; return ret_float((float)x); }
 
