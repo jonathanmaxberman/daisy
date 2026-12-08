@@ -881,6 +881,18 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
             void *p; memcpy(&p, rv, 8); if (!p || !((uint64_t)(uintptr_t)p >> 32)) return (uint32_t)(uintptr_t)p;
             NSUInteger len = [(NSData *)self length]; return low_copy(p, len ? len : 1);
         }
+        if (!strncmp(sel_getName(sel), "rectArrayFor", 12) && g->n > 2) {
+            /* NSLayoutManager's rectArrayFor...Range:...rectCount:: its own array of NSRects (valid until the next
+               call), copied low as the program's float rects (Scrivener's line numbering ruler read it) */
+            NSRect *r; memcpy(&r, rv, 8); if (!r || !((uint64_t)(uintptr_t)r >> 32)) return (uint32_t)(uintptr_t)r;
+            const uint32_t *cw = a + 2; for (int i = 2; i < g->n - 1; i++) cw += words32(g->a[i]);
+            uint32_t n = *cw ? *(uint32_t *)P(*cw) : 0;
+            static float *low; static uint32_t cap;
+            if (n > cap) { if (low) lo_free(low); cap = n + 16; low = lo_alloc(cap * 16, 1); }
+            if (!low) { low = lo_alloc(16 * 16, 1); cap = 16; }
+            for (uint32_t i = 0; i < n; i++) { low[4 * i] = r[i].origin.x; low[4 * i + 1] = r[i].origin.y; low[4 * i + 2] = r[i].size.width; low[4 * i + 3] = r[i].size.height; }
+            return A32(low);
+        }
         /* fall through */
     default: { uint64_t r = 0; to32(rt, rv, (uint8_t *)&r); return r; }
     }
