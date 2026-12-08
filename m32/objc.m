@@ -1124,7 +1124,7 @@ static id kvc_get(id self, SEL _cmd, NSString *key) {
 
 /* ---------------------------------------------------------------- loading the program's Objective-C */
 typedef struct { uint32_t addr, size; } span;
-typedef struct { span mrefs, crefs, minfo, cfstr, imeth, cmeth, cimeth, ccmeth; } objc_img;
+typedef struct { span mrefs, crefs, minfo, cfstr, imeth, cmeth, cimeth, ccmeth, proto; } objc_img;
 static objc_img g_img[16]; static int g_nimg;
 
 static void read_img(const m32_mod *m, objc_img *o) {
@@ -1153,6 +1153,7 @@ static void read_img(const m32_mod *m, objc_img *o) {
                     else if (!strncmp(s->sectname, "__cls_meth", 16)) o->cmeth = sp;
                     else if (!strncmp(s->sectname, "__cat_inst_meth", 16)) o->cimeth = sp;
                     else if (!strncmp(s->sectname, "__cat_cls_meth", 16)) o->ccmeth = sp;
+                    else if (!strncmp(s->sectname, "__protocol", 16)) o->proto = sp;
                 } else if (!strncmp(s->sectname, "__cfstring", 16)) o->cfstr = sp;
             }
         }
@@ -1180,6 +1181,34 @@ static void add_methods(const objc_img *o, Class cls, uint32_t ml, int meta, con
     }
 }
 typedef struct { const objc_img *o; uint32_t c32; int done; } pend;
+/* An old-runtime protocol { isa, name, protocol_list, instance_methods, class_methods }: the native protocol of that
+   name, or a new one that adopts the same protocols. Its address is its handle, so @protocol(X) in the program and
+   -conformsToProtocol: reach the native one. No method descriptions: their types are the 32-bit ones. */
+static Protocol *proto_in(uint32_t p32, int depth) {
+    if (!p32 || depth > 32) return nil;
+    uint64_t v; if (hget(&g_h2o, p32, &v)) return (__bridge Protocol *)(void *)(uintptr_t)v;
+    uint32_t *pr = P(p32); const char *name = pr[1] ? (const char *)P(pr[1]) : NULL;
+    if (!name || !*name) return nil;
+    Protocol *n = objc_getProtocol(name);
+    if (!n) {
+        Protocol *a = objc_allocateProtocol(name);
+        if (a) {
+            for (uint32_t l = pr[2]; l; l = *(uint32_t *)P(l)) {        /* protocol_list { next, count, list[] } */
+                uint32_t *pl = P(l);
+                for (uint32_t k = 0; k < pl[1] && k < 256; k++) { Protocol *q = proto_in(pl[2 + k], depth + 1); if (q) protocol_addProtocol(a, q); }
+            }
+            objc_registerProtocol(a); n = a;
+        } else n = objc_getProtocol(name);         /* made meanwhile under the same name */
+    }
+    if (n) map_pair(p32, (id)n);
+    return n;
+}
+static void adopt_protocols(Class cls, uint32_t list) {
+    for (uint32_t l = list; l; l = *(uint32_t *)P(l)) {
+        uint32_t *pl = P(l);
+        for (uint32_t k = 0; k < pl[1] && k < 256; k++) { Protocol *q = proto_in(pl[2 + k], 0); if (q) class_addProtocol(cls, q); }
+    }
+}
 
 void m32_objc_init(void) {
     pthread_once(&g_once, lock_init);
@@ -1203,6 +1232,9 @@ void m32_objc_init(void) {
             if (s) map_pair(a, (id)s);
         }
     }
+    /* protocols: every one the images define, so @protocol(X) is the native protocol */
+    for (int i = 0; i < g_nimg; i++)
+        for (uint32_t a = g_img[i].proto.addr; a + 20 <= g_img[i].proto.addr + g_img[i].proto.size; a += 20) proto_in(a, 0);
     /* 3. classes, superclasses first (a superclass may be native, or another class of the program) */
     pend pd[4096]; int np = 0;
     struct { const objc_img *o; uint32_t cat; } cats[2048]; int ncat = 0;
@@ -1267,6 +1299,7 @@ void m32_objc_init(void) {
             mc[1] = sup ? cls_handle(object_getClass((id)sup)) : 0;
             uint32_t load_imp = 0;
             add_methods(pd[i].o, cls, c[7], 0, name, NULL);
+            adopt_protocols(cls, c[9]);
             add_methods(pd[i].o, meta, mc[7], 1, name, &load_imp);
             if (c[6]) {              /* instance variables live in the handle block: outlets arrive through KVC */
                 class_addMethod(cls, @selector(setValue:forUndefinedKey:), (IMP)kvc_set, "v@:@@");
@@ -1283,6 +1316,7 @@ void m32_objc_init(void) {
         if (!cls) { fprintf(stderr, "m32 objc: category %s on missing class %s skipped\n", (const char *)P(ca[0]), cn); continue; }
         uint32_t load_imp = 0;
         add_methods(cats[k].o, cls, ca[2], 0, cn, NULL);
+        adopt_protocols(cls, ca[4]);
         add_methods(cats[k].o, object_getClass((id)cls), ca[3], 1, cn, &load_imp);
         if (load_imp && nload < 512) { loads[nload].imp = load_imp; loads[nload].cls = cls_handle(cls); nload++; }
         TR("category %s(%s)\n", cn, (const char *)P(ca[0]));
