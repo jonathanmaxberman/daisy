@@ -19,6 +19,7 @@ static uint64_t ret_float(float f) { return ret_double(f); }      /* x87, as the
 static uint32_t own(CFTypeRef o) { return o ? H(o) : 0; }   /* a created object: the program owns it and releases it (handles hold no reference) */
 
 /* ---------------------------------------------------------------- paths */
+MAC(CGWindowLevelForKey)       { return (uint32_t)CGWindowLevelForKey((CGWindowLevelKey)a[0]); }   /* an int32 level: the same keys and levels */
 MAC(CGContextBeginPath)        { CGContextBeginPath(CGC(0)); return 0; }
 MAC(CGContextClosePath)        { CGContextClosePath(CGC(0)); return 0; }
 MAC(CGContextMoveToPoint)      { CGContextMoveToPoint(CGC(0), FL(a, 1), FL(a, 2)); return 0; }
