@@ -115,11 +115,32 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
    program's stack (the bridge does not switch stacks), so when this thread is already inside program code the new
    frame goes below the native frame that is running now; a thread that never ran program code starts at its top. */
 extern long double m32_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);
+/* Natives run on the program's stack, except those m32_native_stack moves to the thread's own stack (JavaScriptCore
+   refuses to run anywhere else). While one does, m32_prog_sp is where the program's stack is in use down to, so
+   program code it calls back starts below that. */
+__thread uintptr_t m32_prog_sp;
+extern void m32_on_stack(void (*fn)(void *), void *arg, uint64_t sp);
+void m32_native_stack(void (*fn)(void *), void *arg) {
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    uint32_t n = pe2_teb ? *teb32(0x1000) : 0;
+    if (!n || here >> 32) { fn(arg); return; }                      /* already on a native stack */
+    /* the newest entry into program code made from the thread's own stack (a native that ran on the program's
+       stack, NSApplicationMain, made later ones from there): nothing of this thread is live below it */
+    uint64_t top = 0;
+    for (uint32_t i = n; i-- > 0 && !top;) { uint64_t r = *(uint64_t *)(pe2_teb + 0x1008 + 16 * i); if (r >> 32) top = r; }
+    if (!top) { fn(arg); return; }
+    uint64_t sp = (top - 512) & ~15ull;
+    uintptr_t saved = m32_prog_sp; m32_prog_sp = here - 256;
+    m32_on_stack(fn, arg, sp);
+    m32_prog_sp = saved;
+}
 uint32_t m32_call_top(uint32_t n) {
     if (!pe2_teb) pe2_teb = m32_new_thread_block(1u << 20);        /* a native thread calling in for the first time */
     uint32_t top = (*teb32(TEB_STACKTOP) - 64) & ~15u, lim = *teb32(TEB_STACKLIM);
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
-    if (here > lim && here < top) top = (uint32_t)(here - 512) & ~15u;
+    if (!(here > lim && here < top)) here = 0;
+    if (m32_prog_sp > lim && m32_prog_sp < top && (!here || m32_prog_sp < here)) here = m32_prog_sp;   /* a native running on the native stack */
+    if (here) top = (uint32_t)(here - 512) & ~15u;
     top -= (16 - (4 * n) % 16) % 16;                                /* the stack is 16-byte aligned where the arguments end */
     return top;
 }

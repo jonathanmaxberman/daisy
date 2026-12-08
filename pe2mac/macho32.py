@@ -249,6 +249,13 @@ class MRewriter(Rewriter):
         self.sure = set()             # jump-table targets from tables of known length: code beyond doubt
         self.pc_thunks = {}           # address of a "mov reg, [esp]; ret" helper -> the register it loads
 
+    NORETURN = {'_abort', '_exit', '__exit', '___assert_rtn', '___stack_chk_fail', '_objc_exception_throw',
+                '_objc_exception_rethrow', '_objc_terminate', '___cxa_throw', '___cxa_rethrow', '__Unwind_Resume',
+                '_longjmp', '__longjmp', '_siglongjmp', '_pthread_exit', '_err', '_errx', '_verr', '_verrx'}
+
+    def import_noreturn(self, rva):
+        return self.pe.stubs.get(rva) in self.NORETURN
+
     def is_pc_thunk(self, rva):
         if rva in self.pc_thunks:
             return self.pc_thunks[rva]

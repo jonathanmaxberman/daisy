@@ -63,3 +63,16 @@ _m32_guest_longjmp:
     jae 1f
     call _pe2_fix_r11
 1:  jmp r11
+
+# void m32_on_stack(void (*fn)(void *), void *arg, uint64_t sp): fn(arg) with rsp = sp (16-byte aligned), then back
+.globl _m32_on_stack
+_m32_on_stack:
+    push rbp
+    mov rbp, rsp
+    mov rsp, rdx
+    mov rax, rdi
+    mov rdi, rsi
+    call rax
+    mov rsp, rbp
+    pop rbp
+    ret

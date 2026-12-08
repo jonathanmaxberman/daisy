@@ -205,7 +205,7 @@ static uint32_t cls_handle(Class c) {
 /* ---------------------------------------------------------------- types: one node describes a value in both views */
 enum { K_V, K_INT, K_FLT, K_OBJ, K_SEL, K_STR, K_PTR, K_ST, K_FN, K_OPAQUE };
 typedef struct tn {
-    uint8_t k, s32, s64, a32, a64, sgn;
+    uint8_t k, s32, s64, a32, a64, sgn, blk;   /* blk: an object that is a block (@?) */
     uint16_t n;                 /* struct: fields */
     struct tn **f; uint16_t *o32, *o64;
     struct tn *pt;              /* pointer: what it points to (NULL: unknown) */
@@ -283,7 +283,7 @@ static tn *parse(const char **pp, int abi, int ctx, const char *sel) {
     case 'D': t = mk(K_FLT, 12, 16); break;
     case 'v': t = mk(K_V, 0, 0); break;
     case '@': t = mk(K_OBJ, 4, 8);
-        if (*p == '?') p++; else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
+        if (*p == '?') { p++; t->blk = 1; } else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
         break;
     case '#': t = mk(K_OBJ, 4, 8); break;
     case ':': t = mk(K_SEL, 4, 8); break;
@@ -346,13 +346,14 @@ static void wr_int(void *p, int s, int64_t v) { memcpy(p, &v, s); }   /* little-
 static double rd_flt(const void *p, int s) { if (s == 4) return *(float *)p; if (s == 8) return *(double *)p; return (double)*(long double *)p; }
 static void wr_flt(void *p, int s, double v) { if (s == 4) *(float *)p = (float)v; else if (s == 8) *(double *)p = v; else { long double l = v; memcpy(p, &l, 10); } }
 
+static id block_in(uint32_t b32);
 static void to64(const tn *t, const uint8_t *s, uint8_t *d) {
     switch (t->k) {
     case K_INT: { int64_t v = rd_int(s, t->s32, t->sgn);
         if (t->s32 == 4 && t->s64 == 8 && (uint32_t)v == 0x7fffffff) v = INT64_MAX;     /* NSNotFound */
         wr_int(d, t->s64, v); break; }
     case K_FLT: wr_flt(d, t->s64, rd_flt(s, t->s32)); break;
-    case K_OBJ: { id o = O(*(uint32_t *)s); memcpy(d, &o, 8); break; }
+    case K_OBJ: { id o = t->blk ? block_in(*(uint32_t *)s) : O(*(uint32_t *)s); memcpy(d, &o, 8); break; }
     case K_SEL: { SEL x = sel64(*(uint32_t *)s); memcpy(d, &x, 8); break; }
     case K_STR: case K_PTR: case K_FN: { uint64_t v = *(uint32_t *)s; memcpy(d, &v, 8); break; }
     case K_ST: for (int i = 0; i < t->n; i++) to64(t->f[i], s + t->o32[i], d + t->o64[i]); break;
@@ -392,6 +393,7 @@ static void var_kind_of(const char *sel, sig *g) {
     size_t cl = strlen(comp);
     if ((cl >= 6 && !strcasecmp(comp + cl - 6, "format"))) { g->var_kind = 1; g->var_at = 2 + parts; }
     else if ((cl >= 7 && !strcmp(comp + cl - 7, "Objects")) || (cl >= 14 && !strcmp(comp + cl - 14, "ObjectsAndKeys"))) { g->var_kind = 2; g->var_at = 2 + parts; }
+    else if (cl >= 18 && !strcmp(comp + cl - 18, "ColorsAndLocations")) { g->var_kind = 3; g->var_at = 2 + parts; }   /* NSGradient: (location, color)... nil */
 }
 static sig *sig_parse(const char *enc, int abi, const char *sel, const char *enc32) {
     sig *g = calloc(1, sizeof *g);
@@ -408,6 +410,8 @@ static sig *sig_parse(const char *enc, int abi, const char *sel, const char *enc
     g->at = malloc((n ? n : 1) * sizeof(ffi_type *));
     for (int i = 0; i < n; i++) { g->at[i] = g->a[i]->ft; if (i >= 2) g->words += words32(g->a[i]); }
     var_kind_of(sel, g);
+    /* a format or a list's first object is an object: -setLocalizesFormat:(BOOL) only sounds like -appendFormat: */
+    if (g->var_kind && (n < 3 || g->a[n - 1]->k != K_OBJ)) { g->var_kind = 0; g->var_at = -1; }
     if (ffi_prep_cif(&g->cif, FFI_DEFAULT_ABI, n, g->ret->ft, g->at) != FFI_OK) { free(g); return NULL; }
     return g;
 }
@@ -581,6 +585,77 @@ static pmeth *make_method(Class cls, uint32_t name32, uint32_t types32, uint32_t
     return pm;
 }
 
+/* ---------------------------------------------------------------- the program's blocks, given to native code
+   A 32-bit block literal is {isa, flags, reserved, invoke, descriptor, captures...}; descriptor {reserved, size,
+   [copy, dispose], [signature]}. Given where a native method takes a block (@?), it is copied off the program's
+   stack with its own copy helper, then wrapped in a native block whose invoke is a closure: it converts the
+   arguments by the block's signature (the 32-bit one, its 64-bit view derived: integers are NSInteger-wide, a
+   float is a CGFloat) and calls the program's invoke. The wrapper is never freed (it lives as long as any native
+   holder may call it). */
+enum { BLK_NEEDS_FREE = 1 << 24, BLK_HAS_COPY_DISPOSE = 1 << 25, BLK_IS_GLOBAL = 1 << 28, BLK_HAS_SIGNATURE = 1 << 30 };
+typedef struct { unsigned long reserved, size; } nblk_desc;
+typedef struct { void *isa; int32_t flags, reserved; void *invoke; nblk_desc *desc; uint32_t b32; sig *g; ffi_closure *cl; } nblk;
+static nblk_desc g_nblk_desc = {0, sizeof(nblk)};
+extern void *_NSConcreteGlobalBlock[];
+static int in_program(uint32_t a) {
+    for (const m32_mod *const *m = m32_modules; *m; m++) if (a >= (*m)->lo && a < (*m)->hi) return 1;
+    return 0;
+}
+static void enc64_of(const char *e32, char *out, size_t cap) {    /* digits dropped, widths of the 64-bit view */
+    size_t n = 0; int name = 0;
+    for (const char *p = e32; *p && n + 1 < cap; p++) {
+        char c = *p;
+        if (name) { out[n++] = c; if (c == '=') name = 0; continue; }
+        if (c == '{' || c == '(') { out[n++] = c; name = 1; continue; }
+        if (c == '"') { out[n++] = c; for (p++; *p && *p != '"' && n + 1 < cap; p++) out[n++] = *p; if (*p && n + 1 < cap) out[n++] = '"'; if (!*p) break; continue; }
+        if (c >= '0' && c <= '9') continue;
+        out[n++] = c == 'i' || c == 'l' ? 'q' : c == 'I' || c == 'L' ? 'Q' : c == 'f' ? 'd' : c;
+    }
+    out[n] = 0;
+}
+static void nblk_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
+    nblk *b = ud; sig *g = b->g; uint32_t w[160]; int n = 0;
+    (void)cif;
+    w[n++] = b->b32;
+    for (int i = 1; i < g->n && n < 150; i++) { memset(&w[n], 0, 4 * words32(g->a[i])); to32(g->a[i], av[i], (uint8_t *)&w[n]); n += words32(g->a[i]); }
+    uint32_t invoke = ((uint32_t *)P(b->b32))[3];
+    if (g_trace) fprintf(stderr, "m32 objc: -> block %#x\n", b->b32);
+    tn *rt = g->ret;
+    if (rt->k == K_FLT) { long double r = m32_call_fp(invoke, w, n); wr_flt(ret, rt->s64, (double)r); return; }
+    uint64_t r = m32_call(invoke, w, n);
+    if (rt->k == K_V) return;
+    if (rt->k == K_INT) { int64_t v = rd_int(&r, rt->s32, rt->sgn); memcpy(ret, &v, 8); }
+    else { uint64_t z = 0; to64(rt, (uint8_t *)&r, (uint8_t *)&z); memcpy(ret, &z, 8); }
+}
+static id block_in(uint32_t b32) {
+    if (!b32) return nil;
+    uint64_t v; pthread_mutex_lock(&g_lock); int known = hget(&g_h2o, b32, &v); pthread_mutex_unlock(&g_lock);
+    if (known) return (id)(uintptr_t)v;
+    const uint32_t *bl = P(b32);
+    if (!in_program(bl[3]) || !bl[4]) return O(b32);                /* not a block of the program's */
+    const uint32_t *d = P(bl[4]); uint32_t fl = bl[1];
+    const char *e32 = (fl & BLK_HAS_SIGNATURE) ? (const char *)P(d[(fl & BLK_HAS_COPY_DISPOSE) ? 4 : 2]) : NULL;
+    if (!e32) { fprintf(stderr, "m32 objc: a block of the program (%#x) without a signature cannot be given to native code\n", b32); return nil; }
+    char e64[512]; enc64_of(e32, e64, sizeof e64);
+    char e32n[512]; size_t k = 0; for (const char *p = e32; *p && k + 1 < sizeof e32n; p++) if (!(*p >= '0' && *p <= '9')) e32n[k++] = *p; e32n[k] = 0;
+    sig *g = sig_parse(e64, 64, "", e32n);
+    if (!g || !g->n || (g->ret->k == K_ST && g->ret->s32 > 8)) { fprintf(stderr, "m32 objc: cannot take the block signature %s\n", e32); return nil; }
+    uint32_t keep = b32;
+    if (!(fl & BLK_IS_GLOBAL)) {          /* off the program's stack: its own copy helper retains what it captured */
+        uint32_t size = d[1] < 20 ? 20 : d[1];
+        uint32_t *c = lo_alloc(size, 0); memcpy(c, bl, size);
+        c[1] = (fl & ~0xfffe) | BLK_NEEDS_FREE | 2;                  /* reference count 1, as _Block_copy leaves it */
+        if (fl & BLK_HAS_COPY_DISPOSE) { uint32_t w2[2] = {A32(c), b32}; m32_call(d[2], w2, 2); }
+        keep = A32(c);
+    }
+    nblk *b = calloc(1, sizeof *b);
+    b->isa = _NSConcreteGlobalBlock; b->flags = BLK_IS_GLOBAL; b->desc = &g_nblk_desc; b->b32 = keep; b->g = g;
+    b->cl = ffi_closure_alloc(sizeof(ffi_closure), &b->invoke);
+    if (!b->cl || ffi_prep_closure_loc(b->cl, &g->cif, nblk_fn, b, b->invoke) != FFI_OK) { fprintf(stderr, "m32 objc: no closure for a block\n"); return nil; }
+    if (g_trace) fprintf(stderr, "m32 objc: block %#x (%s) given to native code as %p\n", b32, e32, (void *)b);
+    return (id)b;
+}
+
 /* ---------------------------------------------------------------- messages from the program */
 static uint32_t *g_nsapp;
 /* for (x in collection) over a native collection: -countByEnumeratingWithState:objects:count: fills a state of
@@ -589,6 +664,58 @@ static uint32_t *g_nsapp;
    kept for the program's state block; the program gets a low array of handles for the items (the native side may
    hand back more than the program's buffer holds, from its own storage) and a low word for the mutation count. */
 typedef struct { NSFastEnumerationState ns; uint32_t items, nitems, mut; } fenum;
+/* +[NSBundle bundleForClass:] for a class of one of the program's own libraries (a framework inside the app): the
+   native answer is the main bundle (the class was made at run time), but the framework's nibs and images are in
+   its own bundle. The library names its place in its LC_ID_DYLIB (@executable_path/../Frameworks/X.framework/...). */
+static NSBundle *bundle_of(Class c) {
+    const pcls *pc = c ? pcls_of(class_isMetaClass(c) ? objc_getClass(class_getName(c)) : c) : NULL;
+    if (!pc) return nil;
+    for (const m32_mod *const *mp = m32_modules; *mp; mp++) {
+        const struct mach_header *h = P((*mp)->header);
+        if (!(*mp)->header || h->magic != MH_MAGIC || h->filetype != MH_DYLIB) continue;
+        const uint8_t *lc = (const uint8_t *)(h + 1); uint32_t slide = 0; int mine = 0; const char *id = NULL;
+        for (uint32_t i = 0; i < h->ncmds; i++) {
+            const struct segment_command *sg = (const void *)lc;
+            if (sg->cmd == LC_SEGMENT && !strncmp(sg->segname, "__TEXT", 16)) slide = (uint32_t)(*mp)->header - sg->vmaddr;
+            lc += sg->cmdsize;
+        }
+        lc = (const uint8_t *)(h + 1);
+        for (uint32_t i = 0; i < h->ncmds; i++) {
+            const struct load_command *l = (const void *)lc;
+            if (l->cmd == LC_SEGMENT) { const struct segment_command *sg = (const void *)lc; if (pc->c32 >= sg->vmaddr + slide && pc->c32 < sg->vmaddr + slide + sg->vmsize) mine = 1; }
+            if (l->cmd == LC_ID_DYLIB) id = (const char *)lc + ((const struct dylib_command *)lc)->dylib.name.offset;
+            lc += l->cmdsize;
+        }
+        if (!mine || !id) continue;
+        NSString *path = @(id);
+        if ([path hasPrefix:@"@executable_path/"]) path = [[NSBundle mainBundle].executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:[path substringFromIndex:17]];
+        else if ([path hasPrefix:@"@loader_path/"] || [path hasPrefix:@"@rpath/"]) path = [[NSBundle mainBundle].privateFrameworksPath stringByAppendingPathComponent:[path substringFromIndex:[path rangeOfString:@"/"].location + 1]];
+        for (; path.length > 1; path = path.stringByDeletingLastPathComponent)
+            if ([path.pathExtension isEqualToString:@"framework"]) return [NSBundle bundleWithPath:path.stringByStandardizingPath];
+        return nil;
+    }
+    return nil;
+}
+/* NSInvocation's set/getArgument:atIndex: and set/getReturnValue: take a buffer of the value's own size: the
+   program's holds the 32-bit view, so it is converted by the type the invocation's signature gives (index -1: the
+   result) */
+static uint32_t inv_value(NSInvocation *inv, int idx, uint32_t p32, int set) {
+    NSMethodSignature *ms = inv.methodSignature;
+    if (idx >= (int)ms.numberOfArguments || !p32) return 0;
+    const char *t = idx < 0 ? ms.methodReturnType : [ms getArgumentTypeAtIndex:idx], *q = t;
+    NSUInteger size = 0; NSGetSizeAndAlignment(t, &size, NULL);
+    tn *x = parse(&q, 64, 0, "");
+    uint8_t buf[512] = {0};
+    if (size > sizeof buf) { fprintf(stderr, "m32 objc: an NSInvocation value of %lu bytes is not converted\n", (unsigned long)size); return 0; }
+    if (set) {
+        to64(x, P(p32), buf);
+        if (idx < 0) [inv setReturnValue:buf]; else [inv setArgument:buf atIndex:idx];
+    } else {
+        if (idx < 0) [inv getReturnValue:buf]; else [inv getArgument:buf atIndex:idx];
+        to32(x, buf, P(p32));
+    }
+    return 0;
+}
 static uint32_t fast_enum(id self, uint32_t st32, uint32_t buf32, uint32_t len) {
     static NSMutableDictionary *states; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     uint32_t *s = P(st32);
@@ -625,6 +752,36 @@ static void dump_window(id w) {
     dump_view(win.contentView, 1);
 }
 
+/* the native method itself, run on the thread's own stack (m32_native_stack): an exception is caught here, before
+   it would cross back to the program's stack */
+typedef struct { sig *g; void *fn; uint8_t *rv; void **av; int last; const uint32_t *w; Class look; SEL sel; id caught; } ncall;
+static void native_call(void *p) {
+    ncall *c = p; sig *g = c->g;
+    @try {
+        if (g->var_kind) {
+            vargs x = {0};
+            for (int i = 0; i < c->last; i++) va_add(&x, g->a[i]->ft, 0), memcpy(&x.store[i], c->av[i], 8);
+            if (g->var_kind == 1 && c->last > 2) { id f; memcpy(&f, c->av[c->last - 1], 8); if (f) va_format(&x, [f UTF8String], c->w); }
+            else if (g->var_kind == 2) { for (int k = 0; k < 60; k++) { id o = O(c->w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; } }
+            else if (g->var_kind == 3) {        /* after the first color: a location (a CGFloat, promoted to double) and a color, until nil */
+                for (int k = 0; k < 90; ) {
+                    uint64_t d; memcpy(&d, &c->w[k], 8); va_add(&x, &ffi_type_double, d); k += 2;
+                    id o = O(c->w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; k++;
+                }
+            }
+            ffi_cif cif;
+            if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, c->last, x.n, g->ret->ft, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(c->fn), c->rv, x.v);
+        } else ffi_call(&g->cif, FFI_FN(c->fn), c->rv, c->av);
+    } @catch (id e) {
+        if (m32_try_top) c->caught = e;      /* the program catches it: thrown into its @try once msg_send is done */
+        else {
+            BOOL ex = [e isKindOfClass:[NSException class]];
+            fprintf(stderr, "m32 objc: -[%s %s] raised %s: %s; the program gets 0\n", class_getName(c->look), sel_getName(c->sel),
+                    ex ? [[e name] UTF8String] : object_getClassName(e), ex ? [[e reason] UTF8String] : "");
+        }
+        memset(c->rv, 0, 64);
+    }
+}
 static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     uint8_t *retp = NULL;
     if (stret) { retp = P(a[0]); a++; }
@@ -651,6 +808,13 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         return m32_call_in(pm->imp32, w, n, 1);
     }
     if (sel == @selector(countByEnumeratingWithState:objects:count:)) return fast_enum(self, a[2], a[3], a[4]);
+    if (sel == @selector(bundleForClass:) && self == (id)[NSBundle class]) { NSBundle *b = bundle_of(O(a[2])); if (b) return H(b); }
+    if (!super_ && [self isKindOfClass:[NSInvocation class]]) {     /* argument and result buffers hold values of the native size */
+        if (sel == @selector(setArgument:atIndex:)) return inv_value(self, (int32_t)a[3], a[2], 1);
+        if (sel == @selector(getArgument:atIndex:)) return inv_value(self, (int32_t)a[3], a[2], 0);
+        if (sel == @selector(setReturnValue:))      return inv_value(self, -1, a[2], 1);
+        if (sel == @selector(getReturnValue:))      return inv_value(self, -1, a[2], 0);
+    }
     sig *g = native_sig(look, sel, self);
     if (!g) {
         fprintf(stderr, "m32 objc: %s does not respond to %s; the program gets 0\n", class_getName(look), sel_getName(sel));
@@ -680,24 +844,9 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     if (g_trace && last > 2 && (sel == @selector(runModalForWindow:) || sel == @selector(beginSheet:modalForWindow:modalDelegate:didEndSelector:contextInfo:))) {
         id w0; memcpy(&w0, av[2], 8); dump_window(w0);
     }
-    @try {
-        if (g->var_kind) {
-            vargs x = {0};
-            for (int i = 0; i < last; i++) va_add(&x, g->a[i]->ft, 0), memcpy(&x.store[i], av[i], 8);
-            if (g->var_kind == 1 && last > 2) { id f; memcpy(&f, av[last - 1], 8); if (f) va_format(&x, [f UTF8String], w); }
-            else if (g->var_kind == 2) { for (int k = 0; k < 60; k++) { id o = O(w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!w[k]) break; } }
-            ffi_cif cif;
-            if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, last, x.n, g->ret->ft, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(fn), rv, x.v);
-        } else ffi_call(&g->cif, FFI_FN(fn), rv, av);
-    } @catch (id e) {
-        if (m32_try_top) caught = e;      /* the program catches it: thrown into its @try once this frame is done */
-        else {
-            BOOL ex = [e isKindOfClass:[NSException class]];
-            fprintf(stderr, "m32 objc: -[%s %s] raised %s: %s; the program gets 0\n", class_getName(look), sel_getName(sel),
-                    ex ? [[e name] UTF8String] : object_getClassName(e), ex ? [[e reason] UTF8String] : "");
-        }
-        memset(rv, 0, sizeof rv);
-    }
+    ncall c = {g, fn, rv, av, last, w, look, sel, nil};
+    m32_native_stack(native_call, &c);
+    caught = c.caught;
     for (int k = 0; k < nback; k++) { to32(g->a[back[k].i]->pt, back[k].tmp, back[k].lo); free(back[k].tmp); }
     if (caught) deliver(H(caught));
     if (g_nsapp && !*g_nsapp && NSApp) *g_nsapp = H(NSApp);
@@ -919,6 +1068,9 @@ typedef struct { const objc_img *o; uint32_t c32; int done; } pend;
 
 void m32_objc_init(void) {
     pthread_once(&g_once, lock_init);
+    /* classes of frameworks that are gone, in the program's nibs: decoded as their nearest standing ancestor so the
+       rest of the nib still loads (the program's messages to them that NSView lacks get 0) */
+    [NSKeyedUnarchiver setClass:[NSView class] forClassName:@"QTMovieView"];
     for (const m32_mod *const *m = m32_modules; *m && g_nimg < 16; m++) read_img(*m, &g_img[g_nimg++]);
     /* 1. selectors: every message reference and method name becomes the one value for its name */
     for (int i = 0; i < g_nimg; i++) {

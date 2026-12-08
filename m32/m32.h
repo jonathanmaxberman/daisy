@@ -30,7 +30,9 @@ long double m32_call_fp_in(uint32_t orig, const uint32_t *args, uint32_t n, int 
    objc_exception_data), and the way out of the current level for a throw that none catches */
 extern __thread uint32_t m32_try_top, m32_cross_exc;
 void m32_native_throw(uint32_t exc) __attribute__((noreturn));      /* the program's exception, thrown on as a native one */
-uint32_t m32_call_top(uint32_t nargs);                              /* where a call into program code puts its arguments */
+uint32_t m32_call_top(uint32_t nargs);
+void m32_native_stack(void (*fn)(void *), void *arg);       /* fn(arg) on the thread's own stack (core.c) */
+extern __thread uintptr_t m32_prog_sp;                              /* where a call into program code puts its arguments */
 /* Objective-C (objc.m): the program's classes live in the 64-bit runtime; ids it sees are 32-bit handles */
 void     m32_objc_init(void);                                       /* after binding: selectors, classes, strings of every image */
 uint32_t m32_objc_data(const char *name);                           /* a framework constant the program imports (NSApp, NSFontAttributeName...) or 0 */

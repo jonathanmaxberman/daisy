@@ -324,12 +324,12 @@ MAC(NSRectFill)         { NSRectFill(NR(a, 0)); return 0; }
 MAC(NSRectFillUsingOperation) { NSRectFillUsingOperation(NR(a, 0), (NSCompositingOperation)a[4]); return 0; }
 MAC(NSFrameRect)        { NSFrameRect(NR(a, 0)); return 0; }
 MAC(NSFrameRectWithWidth) { NSFrameRectWithWidth(NR(a, 0), FL(a, 4)); return 0; }
-MAC(NSDrawTiledRects) {     /* (bounds, clip, const NSRectEdge *sides, const CGFloat *grays, count): the result rect is dropped */
-    uint32_t n = a[10]; const int32_t *s32 = P(a[8]); const float *g32 = P(a[9]);
-    if (n > 64 || !s32 || !g32) return 0;
+PE2_REG(mac, NSDrawTiledRects, 4, 0, 0) {   /* (NSRect *result, bounds, clip, const NSRectEdge *sides, const CGFloat *grays, count) */
+    uint32_t n = a[11]; const int32_t *s32 = P(a[9]); const float *g32 = P(a[10]);
+    if (n > 64 || (n && (!s32 || !g32))) { put_rect(a[0], NR(a, 1)); return a[0]; }
     NSRectEdge sides[64]; CGFloat grays[64];
     for (uint32_t i = 0; i < n; i++) sides[i] = (NSRectEdge)s32[i], grays[i] = g32[i];
-    NSDrawTiledRects(NR(a, 0), NR(a, 4), sides, grays, n); return 0;
+    put_rect(a[0], NSDrawTiledRects(NR(a, 1), NR(a, 5), sides, grays, n)); return a[0];
 }
 MAC(NSDrawThreePartImage) { /* (frame, start, fill, end, vertical, op, alpha, flipped) */
     NSDrawThreePartImage(NR(a, 0), O(a[4]), O(a[5]), O(a[6]), a[7] & 0xff, (NSCompositingOperation)a[8], FL(a, 9), a[10] & 0xff);
