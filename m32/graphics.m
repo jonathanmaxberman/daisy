@@ -128,6 +128,56 @@ MAC(CGDataProviderCreateSequential) {
     CGDataProviderSequentialCallbacks n = {0, seq_get, seq_skip, seq_rewind, seq_release};
     return own(CGDataProviderCreateSequential(s, &n));
 }
+
+/* gradients: a CGFunction whose evaluate callback is the program's {version, evaluate, releaseInfo}; CGFloat is a
+   float in its view, so each call goes through low float buffers */
+typedef struct { uint32_t info, eval, release; size_t nin, nout; } fncb;
+static void fn_eval(void *i, const CGFloat *in, CGFloat *out) {
+    fncb *f = i; float *lo = lo_alloc((uint32_t)((f->nin + f->nout) * 4), 1);
+    for (size_t k = 0; k < f->nin; k++) lo[k] = (float)in[k];
+    uint32_t args[3] = {f->info, A32(lo), A32(lo + f->nin)}; m32_call(f->eval, args, 3);
+    for (size_t k = 0; k < f->nout; k++) out[k] = lo[f->nin + k];
+    lo_free(lo);
+}
+static void fn_release(void *i) { fncb *f = i; if (f->release) { uint32_t args[1] = {f->info}; m32_call(f->release, args, 1); } free(f); }
+MAC(CGFunctionCreate) {   /* (info, domainDimension, domain, rangeDimension, range, callbacks) */
+    const uint32_t *cb = P(a[5]); if (!cb || !cb[1]) return 0;
+    fncb *f = calloc(1, sizeof *f); f->info = a[0]; f->eval = cb[1]; f->release = cb[2]; f->nin = a[1]; f->nout = a[3];
+    CGFloat dom[16], rng[64]; const float *d = P(a[2]), *r = P(a[4]);
+    if (f->nin > 8 || f->nout > 32) { free(f); return 0; }
+    for (size_t k = 0; d && k < 2 * f->nin; k++) dom[k] = d[k];
+    for (size_t k = 0; r && k < 2 * f->nout; k++) rng[k] = r[k];
+    CGFunctionCallbacks n = {0, fn_eval, fn_release};
+    return own(CGFunctionCreate(f, f->nin, d ? dom : NULL, f->nout, r ? rng : NULL, &n));
+}
+MAC(CGFunctionRelease)       { if (a[0]) CFRelease(CF(a[0])); return 0; }
+MAC(CGShadingCreateAxial)    { return own(CGShadingCreateAxial((CGColorSpaceRef)m32_o(a[0]), CGPointMake(FL(a, 1), FL(a, 2)), CGPointMake(FL(a, 3), FL(a, 4)), (CGFunctionRef)m32_o(a[5]), a[6] & 0xff, a[7] & 0xff)); }
+MAC(CGShadingCreateRadial)   { return own(CGShadingCreateRadial((CGColorSpaceRef)m32_o(a[0]), CGPointMake(FL(a, 1), FL(a, 2)), FL(a, 3), CGPointMake(FL(a, 4), FL(a, 5)), FL(a, 6), (CGFunctionRef)m32_o(a[7]), a[8] & 0xff, a[9] & 0xff)); }
+MAC(CGShadingRelease)        { if (a[0]) CFRelease(CF(a[0])); return 0; }
+MAC(CGContextDrawShading)    { CGContextDrawShading(CGC(0), (CGShadingRef)m32_o(a[1])); return 0; }
+
+/* PDF documents, pages and their dictionaries; a page or dictionary handle is borrowed from its document */
+MAC(CGPDFDocumentCreateWithProvider) { return own(CGPDFDocumentCreateWithProvider((CGDataProviderRef)m32_o(a[0]))); }
+MAC(CGPDFDocumentRelease)    { if (a[0]) CFRelease(CF(a[0])); return 0; }
+MAC(CGPDFDocumentGetNumberOfPages) { return (uint32_t)CGPDFDocumentGetNumberOfPages((CGPDFDocumentRef)m32_o(a[0])); }
+MAC(CGPDFDocumentGetPage)    { CGPDFPageRef p = CGPDFDocumentGetPage((CGPDFDocumentRef)m32_o(a[0]), a[1]); return p ? H(p) : 0; }
+MAC(CGPDFPageGetDictionary)  { CGPDFDictionaryRef d = CGPDFPageGetDictionary((CGPDFPageRef)m32_o(a[0])); return d ? H(d) : 0; }
+MAC(CGPDFDictionaryGetDictionary) {
+    CGPDFDictionaryRef d = NULL; bool ok = CGPDFDictionaryGetDictionary((CGPDFDictionaryRef)m32_o(a[0]), P(a[1]), &d);
+    if (ok && a[2]) *(uint32_t *)P(a[2]) = d ? H(d) : 0; return ok;
+}
+MAC(CGPDFDictionaryGetNumber) {
+    CGPDFReal v = 0; bool ok = CGPDFDictionaryGetNumber((CGPDFDictionaryRef)m32_o(a[0]), P(a[1]), &v);
+    if (ok && a[2]) *(float *)P(a[2]) = (float)v; return ok;
+}
+
+/* a screen or window capture: gone from the macOS 15 SDK, so looked up at run time (nil where it is missing
+   or screen recording is not allowed, as the call itself answers then) */
+MAC(CGWindowListCreateImage) {
+    static CGImageRef (*f)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+    if (!f) f = dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"); if (!f) return 0;
+    return own(f(CGRectMake(FL(a, 0), FL(a, 1), FL(a, 2), FL(a, 3)), a[4], a[5], a[6]));
+}
 MAC(CGDataProviderCreateWithURL) { return own(CGDataProviderCreateWithURL((CFURLRef)O(a[0]))); }
 MAC(CGDataProviderCreateWithCFData) { return own(CGDataProviderCreateWithCFData((CFDataRef)O(a[0]))); }
 MAC(CGImageSourceCreateWithURL)  { return own(CGImageSourceCreateWithURL((CFURLRef)O(a[0]), (CFDictionaryRef)O(a[1]))); }
