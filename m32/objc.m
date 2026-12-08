@@ -885,6 +885,19 @@ static void native_call(void *p) {
     free(xp);
 }
 
+/* -[WebFrame loadRequest:] of a local .webarchive: WebKit no longer opens web archives by URL in a WebView
+   ("Frame load interrupted"), but still does by -loadArchive:. Scrivener shows imported web pages this way. */
+static int web_archive_load(id frame, id req) {
+    static Class wf, wa;
+    if (!wf) { wf = NSClassFromString(@"WebFrame"); wa = NSClassFromString(@"WebArchive"); }
+    if (!wf || !wa || ![frame isKindOfClass:wf] || ![req isKindOfClass:[NSURLRequest class]]) return 0;
+    NSURL *u = [(NSURLRequest *)req URL];
+    if (!u.isFileURL || [u.pathExtension caseInsensitiveCompare:@"webarchive"] != NSOrderedSame) return 0;
+    NSData *d = [NSData dataWithContentsOfURL:u]; if (!d) return 0;
+    id arc = [[wa alloc] performSelector:@selector(initWithData:) withObject:d]; if (!arc) return 0;
+    [frame performSelector:@selector(loadArchive:) withObject:arc]; [arc release];
+    return 1;
+}
 static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     uint8_t *retp = NULL;
     if (stret) { retp = P(a[0]); a++; }
@@ -912,6 +925,7 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     }
     if (sel == @selector(countByEnumeratingWithState:objects:count:)) return fast_enum(self, a[2], a[3], a[4]);
     if (sel == @selector(bundleForClass:) && self == (id)[NSBundle class]) { NSBundle *b = bundle_of(O(a[2])); if (b) return H(b); }
+    if (sel == @selector(loadRequest:) && !super_ && web_archive_load(self, O(a[2]))) return 0;
     if (!super_ && [self isKindOfClass:[NSInvocation class]]) {     /* argument and result buffers hold values of the native size */
         if (sel == @selector(setArgument:atIndex:)) return inv_value(self, (int32_t)a[3], a[2], 1);
         if (sel == @selector(getArgument:atIndex:)) return inv_value(self, (int32_t)a[3], a[2], 0);
