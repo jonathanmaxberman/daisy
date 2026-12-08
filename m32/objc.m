@@ -785,6 +785,14 @@ static NSBundle *bundle_of(Class c) {
     }
     return nil;
 }
+/* ... and the same answer when AppKit asks natively: NSWindowController and NSViewController look for their nib in
+   the bundle of their owner's class (Scrivener's About panel lives in ScrAppKit.framework) */
+static NSBundle *(*g_bundle_for_class)(id, SEL, Class);
+static NSBundle *bundle_for_class(id self, SEL sel, Class c) { NSBundle *b = bundle_of(c); return b ? b : g_bundle_for_class(self, sel, c); }
+__attribute__((constructor)) static void hook_bundle_for_class(void) {
+    Method m = class_getClassMethod([NSBundle class], @selector(bundleForClass:));
+    if (m) g_bundle_for_class = (void *)method_setImplementation(m, (IMP)bundle_for_class);
+}
 /* NSInvocation's set/getArgument:atIndex: and set/getReturnValue: take a buffer of the value's own size: the
    program's holds the 32-bit view, so it is converted by the type the invocation's signature gives (index -1: the
    result) */
