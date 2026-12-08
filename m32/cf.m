@@ -436,18 +436,27 @@ MAC(CFPreferencesAppSynchronize) { return ret_bool(CFPreferencesAppSynchronize(C
 MAC(CSCopyUserName)  { return H(CSCopyUserName(a[0] & 0xff)); }
 
 /* ---- AppKit C functions ---- */
-MAC(NSApplicationMain) {
-    int argc = (int)a[0]; const char **argv = calloc(argc + 1, sizeof *argv);
-    for (int i = 0; i < argc; i++) argv[i] = (const char *)P(((uint32_t *)P(a[1]))[i]);
+/* The event loop runs on the thread's own stack (m32_native_stack), like every Objective-C message: what it fires
+   itself (timers, WebKit loading a page and running its scripts) would otherwise run on the program's stack, and
+   JavaScriptCore stops the process when the stack is not the thread's (sanitizeStackForVM). */
+typedef struct { int argc; const char **argv; uint32_t r; } appmain;
+static void app_main(void *p) {
+    appmain *m = p;
     /* An exception nobody catches must not unwind into the program's 32-bit frames (the unwinder cannot read them and
        the process dies with a bad access): it is caught here, reported, and the event loop goes on, as AppKit of the
        time did for exceptions raised while handling an event. */
-    @try { return (uint32_t)NSApplicationMain(argc, argv); }
+    @try { m->r = (uint32_t)NSApplicationMain(m->argc, m->argv); return; }
     @catch (NSException *e) { fprintf(stderr, "m32: exception in the event loop: %s: %s (the app goes on)\n", e.name.UTF8String, e.reason.UTF8String); }
     for (;;) {
-        @try { [NSApp run]; return 0; }
+        @try { [NSApp run]; m->r = 0; return; }
         @catch (NSException *e) { fprintf(stderr, "m32: exception in the event loop: %s: %s (the app goes on)\n", e.name.UTF8String, e.reason.UTF8String); }
     }
+}
+MAC(NSApplicationMain) {
+    appmain m = {(int)a[0], calloc(a[0] + 1, sizeof(char *)), 0};
+    for (int i = 0; i < m.argc; i++) m.argv[i] = (const char *)P(((uint32_t *)P(a[1]))[i]);
+    m32_native_stack(app_main, &m);
+    return m.r;
 }
 MAC(NSApplicationLoad) { return ret_bool(NSApplicationLoad()); }
 MAC(NSBeep)          { NSBeep(); return 0; }
