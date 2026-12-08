@@ -342,7 +342,7 @@ static int needs_conv(const tn *t) {
 
 static int64_t rd_int(const void *p, int s, int sg) {
     switch (s) { case 1: return sg ? *(int8_t *)p : *(uint8_t *)p; case 2: return sg ? *(int16_t *)p : *(uint16_t *)p;
-                 case 4: return sg ? *(int32_t *)p : *(uint32_t *)p; default: return *(int64_t *)p; }
+                 case 4: return sg ? (int64_t)*(int32_t *)p : (int64_t)*(uint32_t *)p;   /* each side widened: int32_t ? uint32_t is unsigned */ default: return *(int64_t *)p; }
 }
 static void wr_int(void *p, int s, int64_t v) { memcpy(p, &v, s); }   /* little-endian: the low bytes */
 static double rd_flt(const void *p, int s) { if (s == 4) return *(float *)p; if (s == 8) return *(double *)p; return (double)*(long double *)p; }
